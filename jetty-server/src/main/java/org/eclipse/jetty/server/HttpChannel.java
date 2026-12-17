@@ -46,6 +46,7 @@ import org.eclipse.jetty.http.HttpHeaderValue;
 import org.eclipse.jetty.http.HttpMethod;
 import org.eclipse.jetty.http.HttpScheme;
 import org.eclipse.jetty.http.HttpStatus;
+import org.eclipse.jetty.http.HttpURI;
 import org.eclipse.jetty.http.HttpVersion;
 import org.eclipse.jetty.http.MetaData;
 import org.eclipse.jetty.io.ByteBufferPool;
@@ -58,6 +59,7 @@ import org.eclipse.jetty.server.handler.ContextHandler;
 import org.eclipse.jetty.server.handler.ErrorHandler;
 import org.eclipse.jetty.util.BufferUtil;
 import org.eclipse.jetty.util.Callback;
+import org.eclipse.jetty.util.HostPort;
 import org.eclipse.jetty.util.SharedBlockingCallback.Blocker;
 import org.eclipse.jetty.util.log.Log;
 import org.eclipse.jetty.util.log.Logger;
@@ -836,6 +838,96 @@ public class HttpChannel implements Runnable, HttpOutput.Interceptor
             LOG.debug("REQUEST for {} on {}{}{} {} {}{}{}",request.getURIString(),this,System.lineSeparator(),
                     request.getMethod(),request.getURIString(),request.getHttpVersion(),System.lineSeparator(),
                     request.getFields());
+
+        // The authority of the request must agree with the Host header, if the client sent
+        // one, otherwise the request is ambiguous and could be resolved to different targets
+        // by this server and by any intermediary that forwarded it.  Channels that have
+        // already made this check against the raw request-target itself are skipped.
+        if (!isAuthorityCheckedAgainstHost())
+        {
+            HttpURI uri = request.getURI();
+            // Every Host header must agree, so that a duplicate cannot hide a mismatch.
+            for (String host : request.getFields().getValuesList(HttpHeader.HOST))
+            {
+                if (!authorityMatches(uri.getAuthority(), host, uri.getScheme()))
+                {
+                    if (!_configuration.isMismatchedAuthorityAllowed())
+                        throw new BadMessageException(HttpStatus.BAD_REQUEST_400, "Authority!=Host");
+                    if (LOG.isDebugEnabled())
+                        LOG.debug("Authority!=Host {} {}", uri.getAuthority(), host);
+                }
+            }
+        }
+    }
+
+    /**
+     * <p>Indicates whether this channel has already verified that the authority sent by the
+     * client agrees with the {@code Host} header, so that {@link #onRequest(MetaData.Request)}
+     * does not check it again.</p>
+     * <p>{@link HttpChannelOverHttp} returns {@code true} because it alone sees the raw
+     * request-target, whose authority is not always retained in the {@link HttpURI} (an
+     * authority-form target, as used by {@code CONNECT}, is parsed as the path).  Channels
+     * that receive the authority out of band, such as the HTTP/2 {@code :authority}
+     * pseudo-header, return {@code false} and are checked by
+     * {@link #onRequest(MetaData.Request)}.</p>
+     *
+     * @return whether the authority has already been checked against the {@code Host} header
+     */
+    boolean isAuthorityCheckedAgainstHost()
+    {
+        return false;
+    }
+
+    /**
+     * <p>Checks that the authority sent by the client, if any, is consistent with the
+     * authority sent in the {@code Host} header, if any.</p>
+     *
+     * @param authority the authority sent by the client, or {@code null} if there was none
+     * @param host the value of the {@code Host} header, or {@code null} if there was none
+     * @param scheme the scheme of the request, used to resolve a missing port; may be {@code null}
+     * @return whether the two authorities may be considered the same
+     */
+    static boolean authorityMatches(String authority, String host, String scheme)
+    {
+        // Either both are null or only one is present.
+        if (authority == null || host == null)
+            return true;
+
+        // Both are present, must match.
+
+        // Direct hit, hosts must be compared ignoring case.
+        if (authority.equalsIgnoreCase(host))
+            return true;
+
+        // Handle default ports: example.com matches example.com:80.
+        int defaultPort = getDefaultPortForScheme(scheme);
+        HostPort authorityHostPort;
+        HostPort hostPort;
+        try
+        {
+            authorityHostPort = new HostPort(authority);
+            hostPort = new HostPort(host);
+        }
+        catch (IllegalArgumentException e)
+        {
+            if (LOG.isDebugEnabled())
+                LOG.debug(e);
+            return false;
+        }
+        if (authorityHostPort.getPort(defaultPort) != hostPort.getPort(defaultPort))
+            return false;
+
+        // Same effective port, compare hosts ignoring case.
+        return authorityHostPort.getHost().equalsIgnoreCase(hostPort.getHost());
+    }
+
+    private static int getDefaultPortForScheme(String scheme)
+    {
+        if (HttpScheme.HTTP.is(scheme) || HttpScheme.WS.is(scheme))
+            return 80;
+        if (HttpScheme.HTTPS.is(scheme) || HttpScheme.WSS.is(scheme))
+            return 443;
+        return -1;
     }
 
     public boolean onContent(HttpInput.Content content)

@@ -46,7 +46,10 @@ import javax.servlet.http.HttpServlet;
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
 
+import org.eclipse.jetty.http.HostPortHttpField;
 import org.eclipse.jetty.http.HttpFields;
+import org.eclipse.jetty.http.HttpHeader;
+import org.eclipse.jetty.http.HttpScheme;
 import org.eclipse.jetty.http.HttpVersion;
 import org.eclipse.jetty.http.MetaData;
 import org.eclipse.jetty.http2.ErrorCode;
@@ -168,6 +171,178 @@ public class HTTP2ServerTest extends AbstractServerTest
             assertEquals(200, responseMetaData.getStatus());
         }
     }
+
+    @Test
+    public void testRequestWithMatchingHostHeader() throws Exception
+    {
+        final AtomicBoolean serviced = new AtomicBoolean();
+        startServer(newServlet(serviced));
+
+        // The Host header agrees with the :authority pseudo-header.
+        HttpFields fields = new HttpFields();
+        fields.put(HttpHeader.HOST, "localhost:" + connector.getLocalPort());
+
+        assertEquals(200, sendRequest(fields));
+        assertTrue(serviced.get());
+    }
+
+    @Test
+    public void testRequestWithMismatchedHostHeader() throws Exception
+    {
+        final AtomicBoolean serviced = new AtomicBoolean();
+        startServer(newServlet(serviced));
+
+        // The Host header names a different host than the :authority pseudo-header,
+        // so the request is ambiguous and must be rejected rather than resolved to
+        // the :authority while an intermediary resolves it to the Host header.
+        HttpFields fields = new HttpFields();
+        fields.put(HttpHeader.HOST, "otherhost:9999");
+
+        assertEquals(400, sendRequest(fields));
+        assertFalse(serviced.get());
+    }
+
+    @Test
+    public void testRequestWithMismatchedHostHeaderPortOnly() throws Exception
+    {
+        final AtomicBoolean serviced = new AtomicBoolean();
+        startServer(newServlet(serviced));
+
+        // Same host, different port: still ambiguous.
+        HttpFields fields = new HttpFields();
+        fields.put(HttpHeader.HOST, "localhost:" + (connector.getLocalPort() + 1));
+
+        assertEquals(400, sendRequest(fields));
+        assertFalse(serviced.get());
+    }
+
+    @Test
+    public void testRequestWithDuplicateHostHeaderOneMismatched() throws Exception
+    {
+        final AtomicBoolean serviced = new AtomicBoolean();
+        startServer(newServlet(serviced));
+
+        // A matching Host header must not hide a second, mismatching, Host header.
+        HttpFields fields = new HttpFields();
+        fields.add(HttpHeader.HOST, "localhost:" + connector.getLocalPort());
+        fields.add(HttpHeader.HOST, "otherhost:9999");
+
+        assertEquals(400, sendRequest(fields));
+        assertFalse(serviced.get());
+    }
+
+    @Test
+    public void testRequestWithCaseInsensitiveMatchingHostHeader() throws Exception
+    {
+        final AtomicBoolean serviced = new AtomicBoolean();
+        startServer(newServlet(serviced));
+
+        HttpFields fields = new HttpFields();
+        fields.put(HttpHeader.HOST, "LocalHost:" + connector.getLocalPort());
+
+        assertEquals(200, sendRequest(fields));
+        assertTrue(serviced.get());
+    }
+
+    @Test
+    public void testRequestWithDefaultPortHostHeader() throws Exception
+    {
+        final AtomicBoolean serviced = new AtomicBoolean();
+        startServer(newServlet(serviced));
+
+        // An :authority without port and a Host header with the default port are the same authority.
+        HttpFields fields = new HttpFields();
+        fields.put(HttpHeader.HOST, "localhost:80");
+        MetaData.Request metaData = new MetaData.Request("GET", HttpScheme.HTTP, new HostPortHttpField("localhost"), path, HttpVersion.HTTP_2, fields);
+
+        assertEquals(200, sendRequest(metaData));
+        assertTrue(serviced.get());
+    }
+
+    @Test
+    public void testRequestWithMismatchedHostHeaderAllowed() throws Exception
+    {
+        final AtomicBoolean serviced = new AtomicBoolean();
+        startServer(newServlet(serviced));
+        connector.getConnectionFactory(HTTP2ServerConnectionFactory.class).getHttpConfiguration().setMismatchedAuthorityAllowed(true);
+
+        HttpFields fields = new HttpFields();
+        fields.put(HttpHeader.HOST, "otherhost:9999");
+
+        assertEquals(200, sendRequest(fields));
+        assertTrue(serviced.get());
+    }
+
+    private HttpServlet newServlet(final AtomicBoolean serviced)
+    {
+        return new HttpServlet()
+        {
+            @Override
+            protected void service(HttpServletRequest req, HttpServletResponse resp)
+            {
+                serviced.set(true);
+            }
+        };
+    }
+
+    /**
+     * Sends a single HTTP/2 GET request carrying the given fields and returns the
+     * status of the response.
+     *
+     * @param fields the request headers, sent in addition to the pseudo-headers
+     * @return the status of the response
+     * @throws Exception if the request could not be sent
+     */
+    private int sendRequest(HttpFields fields) throws Exception
+    {
+        return sendRequest(newRequest("GET", fields));
+    }
+
+    /**
+     * Sends a single HTTP/2 request and returns the status of the response.
+     *
+     * @param metaData the request to send
+     * @return the status of the response
+     * @throws Exception if the request could not be sent
+     */
+    private int sendRequest(MetaData.Request metaData) throws Exception
+    {
+        ByteBufferPool.Lease lease = new ByteBufferPool.Lease(byteBufferPool);
+        generator.control(lease, new PrefaceFrame());
+        generator.control(lease, new SettingsFrame(new HashMap<>(), false));
+        generator.control(lease, new HeadersFrame(1, metaData, null, true));
+
+        try (Socket client = new Socket("localhost", connector.getLocalPort()))
+        {
+            OutputStream output = client.getOutputStream();
+            for (ByteBuffer buffer : lease.getByteBuffers())
+            {
+                output.write(BufferUtil.toArray(buffer));
+            }
+
+            final CountDownLatch latch = new CountDownLatch(1);
+            final AtomicReference<HeadersFrame> frameRef = new AtomicReference<>();
+            Parser parser = new Parser(byteBufferPool, new Parser.Listener.Adapter()
+            {
+                @Override
+                public void onHeaders(HeadersFrame frame)
+                {
+                    frameRef.set(frame);
+                    latch.countDown();
+                }
+            }, 4096, 8192);
+            parser.init(UnaryOperator.identity());
+
+            parseResponse(client, parser);
+
+            assertTrue(latch.await(5, TimeUnit.SECONDS));
+
+            HeadersFrame response = frameRef.get();
+            assertNotNull(response);
+            return ((MetaData.Response)response.getMetaData()).getStatus();
+        }
+    }
+
 
     @Test
     public void testRequestResponseContent() throws Exception

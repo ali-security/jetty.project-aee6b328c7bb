@@ -55,6 +55,14 @@ public class HttpChannelOverHttp extends HttpChannel implements HttpParser.Reque
     private final MetaData.Request _metadata = new MetaData.Request(_fields);
     private final HttpConnection _httpConnection;
     private HttpField _connection;
+    private HttpField _hostField;
+    /**
+     * The authority sent by the client in the request-target itself, either in
+     * absolute-form (eg {@code GET http://host:port/path HTTP/1.1}) or in authority-form
+     * (eg {@code CONNECT host:port HTTP/1.1}); {@code null} if the request-target carried
+     * no authority (origin-form and asterisk-form).
+     */
+    private String _requestTargetAuthority;
     private HttpField _upgrade = null;
     private boolean _delayedForContent;
     private boolean _unknownExpectation = false;
@@ -85,6 +93,8 @@ public class HttpChannelOverHttp extends HttpChannel implements HttpParser.Reque
         _expect102Processing = false;
         _metadata.recycle();
         _connection = null;
+        _hostField = null;
+        _requestTargetAuthority = null;
         _fields.clear();
         _upgrade = null;
         _trailers = null;
@@ -107,6 +117,14 @@ public class HttpChannelOverHttp extends HttpChannel implements HttpParser.Reque
     {
         _metadata.setMethod(method);
         _metadata.getURI().parseRequestTarget(method, uri);
+        // Remember the authority carried by the request-target itself, before the Host
+        // header can be applied to the URI, so that headerComplete() can check that the
+        // two agree.  An authority-form target (CONNECT) is parsed as the path, while an
+        // absolute-form target sets the authority of the URI.
+        if (HttpMethod.CONNECT.is(method))
+            _requestTargetAuthority = uri;
+        else
+            _requestTargetAuthority = _metadata.getURI().isAbsolute() ? _metadata.getURI().getAuthority() : null;
         _metadata.setHttpVersion(version);
         _unknownExpectation = false;
         _expect100Continue = false;
@@ -128,6 +146,10 @@ public class HttpChannelOverHttp extends HttpChannel implements HttpParser.Reque
                     break;
 
                 case HOST:
+                    // Keep the first Host header that disagrees with the authority of the
+                    // request-target, so that a duplicate Host header cannot hide a mismatch.
+                    if (_hostField == null || authorityMatches(_requestTargetAuthority, _hostField.getValue()))
+                        _hostField = field;
                     if (!_metadata.getURI().isAbsolute() && field instanceof HostPortHttpField)
                     {
                         HostPortHttpField hp = (HostPortHttpField)field;
@@ -287,6 +309,17 @@ public class HttpChannelOverHttp extends HttpChannel implements HttpParser.Reque
     @Override
     public boolean headerComplete()
     {
+        // The authority of the request-target, if any, must agree with the Host header,
+        // otherwise the request is ambiguous and could be interpreted differently by
+        // this server and by any intermediary that forwarded it.
+        if (!authorityMatches(_requestTargetAuthority, _hostField == null ? null : _hostField.getValue()))
+        {
+            if (!getHttpConfiguration().isMismatchedAuthorityAllowed())
+                throw new BadMessageException(HttpStatus.BAD_REQUEST_400, "Authority!=Host");
+            if (LOG.isDebugEnabled())
+                LOG.debug("Authority!=Host {} {}", _requestTargetAuthority, _hostField);
+        }
+
         if (_complianceViolations != null && !_complianceViolations.isEmpty())
         {
             this.getRequest().setAttribute(HttpCompliance.VIOLATIONS_ATTR, _complianceViolations);
@@ -397,6 +430,28 @@ public class HttpChannelOverHttp extends HttpChannel implements HttpParser.Reque
                 && _httpConnection.isRequestBufferEmpty());
 
         return !_delayedForContent;
+    }
+
+    /**
+     * <p>Checks that the authority sent in the request-target, if any, is consistent
+     * with the authority sent in the {@code Host} header, if any.</p>
+     *
+     * @param authority the authority of the request-target, or {@code null} if there was none
+     * @param host the value of the {@code Host} header, or {@code null} if there was none
+     * @return whether the two authorities may be considered the same
+     */
+    private boolean authorityMatches(String authority, String host)
+    {
+        return authorityMatches(authority, host, _metadata.getURI().getScheme());
+    }
+
+    @Override
+    boolean isAuthorityCheckedAgainstHost()
+    {
+        // The check is made by headerComplete() against the raw request-target, which
+        // retains the authority of an authority-form target (as used by CONNECT) that
+        // parseRequestTarget() parses as the path rather than as the authority.
+        return true;
     }
 
     boolean onIdleTimeout(Throwable timeout)

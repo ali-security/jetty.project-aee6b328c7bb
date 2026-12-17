@@ -1187,7 +1187,7 @@ public class HttpConnectionTest
             int offset=0;
 
             response=connector.getResponse("CONNECT www.webtide.com:8080 HTTP/1.1\r\n"+
-                                           "Host: myproxy:8888\r\n"+
+                                           "Host: www.webtide.com:8080\r\n"+
                                            "\r\n",200,TimeUnit.MILLISECONDS);
             checkContains(response,offset,"HTTP/1.1 200");
         }
@@ -1196,6 +1196,175 @@ public class HttpConnectionTest
             if(response != null)
                 System.err.println(response);
             throw e;
+        }
+    }
+
+    @Test
+    public void testCONNECTWithMismatchedHost() throws Exception
+    {
+        // The authority-form request-target does not agree with the Host header.
+        String response=connector.getResponse("CONNECT www.webtide.com:8080 HTTP/1.1\r\n"+
+                                              "Host: myproxy:8888\r\n"+
+                                              "\r\n");
+        checkContains(response,0,"HTTP/1.1 400");
+        checkContains(response,0,"Authority!=Host");
+    }
+
+    @Test
+    public void testCONNECTWithMismatchedHostPortOnly() throws Exception
+    {
+        String response=connector.getResponse("CONNECT www.webtide.com:8080 HTTP/1.1\r\n"+
+                                              "Host: www.webtide.com:9999\r\n"+
+                                              "\r\n");
+        checkContains(response,0,"HTTP/1.1 400");
+        checkContains(response,0,"Authority!=Host");
+    }
+
+    @Test
+    public void testAbsoluteURIWithMismatchedHost() throws Exception
+    {
+        String response=connector.getResponse("GET http://myhost:8888/R1 HTTP/1.1\r\n"+
+                                              "Host: wrong:666\r\n"+
+                                              "Connection: close\r\n"+
+                                              "\r\n");
+        checkContains(response,0,"HTTP/1.1 400");
+        checkContains(response,0,"Authority!=Host");
+    }
+
+    @Test
+    public void testAbsoluteURIWithMismatchedHostPortOnly() throws Exception
+    {
+        String response=connector.getResponse("GET http://myhost/R1 HTTP/1.1\r\n"+
+                                              "Host: myhost:8888\r\n"+
+                                              "Connection: close\r\n"+
+                                              "\r\n");
+        checkContains(response,0,"HTTP/1.1 400");
+        checkContains(response,0,"Authority!=Host");
+    }
+
+    @Test
+    public void testAbsoluteURIWithDuplicateHostOneMismatched() throws Exception
+    {
+        // A matching Host header must not hide a second, mismatching, Host header, whatever their order.
+        String response=connector.getResponse("GET http://myhost:8888/R1 HTTP/1.1\r\n"+
+                                              "Host: myhost:8888\r\n"+
+                                              "Host: wrong:666\r\n"+
+                                              "Connection: close\r\n"+
+                                              "\r\n");
+        checkContains(response,0,"HTTP/1.1 400");
+        checkContains(response,0,"Authority!=Host");
+
+        response=connector.getResponse("GET http://myhost:8888/R1 HTTP/1.1\r\n"+
+                                       "Host: wrong:666\r\n"+
+                                       "Host: myhost:8888\r\n"+
+                                       "Connection: close\r\n"+
+                                       "\r\n");
+        checkContains(response,0,"HTTP/1.1 400");
+        checkContains(response,0,"Authority!=Host");
+    }
+
+    @Test
+    public void testAbsoluteURIWithMatchingHost() throws Exception
+    {
+        String response=connector.getResponse("GET http://myhost:8888/R1 HTTP/1.1\r\n"+
+                                              "Host: myhost:8888\r\n"+
+                                              "Connection: close\r\n"+
+                                              "\r\n");
+        int offset=0;
+        offset=checkContains(response,offset,"HTTP/1.1 200");
+        checkContains(response,offset,"pathInfo=/R1");
+    }
+
+    @Test
+    public void testAbsoluteURIWithCaseInsensitiveMatchingHost() throws Exception
+    {
+        String response=connector.getResponse("GET http://MyHost:8888/R1 HTTP/1.1\r\n"+
+                                              "Host: myhost:8888\r\n"+
+                                              "Connection: close\r\n"+
+                                              "\r\n");
+        int offset=0;
+        offset=checkContains(response,offset,"HTTP/1.1 200");
+        checkContains(response,offset,"pathInfo=/R1");
+    }
+
+    @Test
+    public void testAbsoluteURIWithDefaultPortHost() throws Exception
+    {
+        // http://example.com/ and example.com:80 are the same authority.
+        String response=connector.getResponse("GET http://myhost/R1 HTTP/1.1\r\n"+
+                                              "Host: myhost:80\r\n"+
+                                              "Connection: close\r\n"+
+                                              "\r\n");
+        int offset=0;
+        offset=checkContains(response,offset,"HTTP/1.1 200");
+        checkContains(response,offset,"pathInfo=/R1");
+
+        response=connector.getResponse("GET http://myhost:80/R1 HTTP/1.1\r\n"+
+                                       "Host: myhost\r\n"+
+                                       "Connection: close\r\n"+
+                                       "\r\n");
+        offset=0;
+        offset=checkContains(response,offset,"HTTP/1.1 200");
+        checkContains(response,offset,"pathInfo=/R1");
+
+        response=connector.getResponse("GET https://myhost/R1 HTTP/1.1\r\n"+
+                                       "Host: myhost:443\r\n"+
+                                       "Connection: close\r\n"+
+                                       "\r\n");
+        offset=0;
+        offset=checkContains(response,offset,"HTTP/1.1 200");
+        checkContains(response,offset,"pathInfo=/R1");
+    }
+
+    @Test
+    public void testAbsoluteURIWithNoHost() throws Exception
+    {
+        // No Host header at all: nothing to disagree with.
+        String response=connector.getResponse("GET http://myhost:8888/R1 HTTP/1.0\r\n"+
+                                              "Connection: close\r\n"+
+                                              "\r\n");
+        int offset=0;
+        offset=checkContains(response,offset,"HTTP/1.1 200");
+        checkContains(response,offset,"pathInfo=/R1");
+    }
+
+    @Test
+    public void testRelativeURIWithAnyHost() throws Exception
+    {
+        // An origin-form request-target carries no authority, so the Host header is used as-is.
+        String response=connector.getResponse("GET /R1 HTTP/1.1\r\n"+
+                                              "Host: anyhost:8888\r\n"+
+                                              "Connection: close\r\n"+
+                                              "\r\n");
+        int offset=0;
+        offset=checkContains(response,offset,"HTTP/1.1 200");
+        checkContains(response,offset,"pathInfo=/R1");
+    }
+
+    @Test
+    public void testAbsoluteURIWithMismatchedHostAllowed() throws Exception
+    {
+        Server server = new Server();
+        try
+        {
+            HttpConfiguration config = new HttpConfiguration();
+            config.setMismatchedAuthorityAllowed(true);
+            LocalConnector local = new LocalConnector(server,new HttpConnectionFactory(config),null);
+            server.addConnector(local);
+            server.setHandler(new DumpHandler());
+            server.start();
+
+            String response=local.getResponse("GET http://myhost:8888/R1 HTTP/1.1\r\n"+
+                                              "Host: wrong:666\r\n"+
+                                              "Connection: close\r\n"+
+                                              "\r\n");
+            int offset=0;
+            offset=checkContains(response,offset,"HTTP/1.1 200");
+            checkContains(response,offset,"pathInfo=/R1");
+        }
+        finally
+        {
+            server.stop();
         }
     }
 

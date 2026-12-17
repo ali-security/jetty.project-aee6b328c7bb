@@ -612,7 +612,7 @@ public abstract class RFC2616BaseTest
 
         StringBuffer req7 = new StringBuffer();
         req7.append("GET http://VirtualHost/tests/ HTTP/1.1\n");
-        req7.append("Host: localhost\n"); // is ignored (would normally trigger default context)
+        req7.append("Host: VirtualHost\n"); // must agree with the authority of the absolute URI
         req7.append("Connection: close\n");
         req7.append("\n");
 

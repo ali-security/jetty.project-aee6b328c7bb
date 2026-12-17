@@ -76,6 +76,7 @@ public class HttpConfiguration implements Dumpable
     private CookieCompliance _responseCookieCompliance = CookieCompliance.RFC6265;
     private MultiPartFormDataCompliance _multiPartCompliance = MultiPartFormDataCompliance.LEGACY; // TODO change default in jetty-10
     private boolean _notifyRemoteAsyncErrors = true;
+    private boolean _mismatchedAuthorityAllowed = false;
 
     /**
      * <p>An interface that allows a request object to be customized 
@@ -139,6 +140,7 @@ public class HttpConfiguration implements Dumpable
         _requestCookieCompliance =config._requestCookieCompliance;
         _responseCookieCompliance =config._responseCookieCompliance;
         _notifyRemoteAsyncErrors=config._notifyRemoteAsyncErrors;
+        _mismatchedAuthorityAllowed=config._mismatchedAuthorityAllowed;
     }
     
     /**
@@ -622,6 +624,33 @@ public class HttpConfiguration implements Dumpable
         return _notifyRemoteAsyncErrors;
     }
 
+    /**
+     * <p>Sets whether a request whose authority, either sent in the request-target
+     * (eg {@code GET http://host:port/path HTTP/1.1} or {@code CONNECT host:port HTTP/1.1})
+     * or in the HTTP/2 {@code :authority} pseudo-header, is allowed when that authority
+     * does not match the {@code Host} header.</p>
+     * <p>Such a request is ambiguous, as this server and any intermediary that forwarded
+     * it may resolve it to different targets, so by default it is rejected with a
+     * {@code 400 Bad Request}.</p>
+     *
+     * @param allowed whether an authority that does not match the {@code Host} header is allowed
+     * @see #isMismatchedAuthorityAllowed()
+     */
+    public void setMismatchedAuthorityAllowed(boolean allowed)
+    {
+        _mismatchedAuthorityAllowed = allowed;
+    }
+
+    /**
+     * @return whether an authority that does not match the {@code Host} header is allowed
+     * @see #setMismatchedAuthorityAllowed(boolean)
+     */
+    @ManagedAttribute("Whether an authority that does not match the Host header is allowed")
+    public boolean isMismatchedAuthorityAllowed()
+    {
+        return _mismatchedAuthorityAllowed;
+    }
+
     @Override public String dump()
     {
         return Dumpable.dump(this);
@@ -651,7 +680,8 @@ public class HttpConfiguration implements Dumpable
             "minResponseDataRate=" + _minResponseDataRate,
             "cookieCompliance=" + _requestCookieCompliance,
             "setRequestCookieCompliance=" + _responseCookieCompliance,
-            "notifyRemoteAsyncErrors=" + _notifyRemoteAsyncErrors
+            "notifyRemoteAsyncErrors=" + _notifyRemoteAsyncErrors,
+            "mismatchedAuthorityAllowed=" + _mismatchedAuthorityAllowed
         );
     }
 
