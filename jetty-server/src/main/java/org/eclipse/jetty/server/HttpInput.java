@@ -364,7 +364,7 @@ public class HttpInput extends ServletInputStream implements Runnable
     protected Content nextContent() throws IOException
     {
         Content content = nextNonSentinelContent();
-        if (content == null && !isFinished())
+        if (content == null && !isFinished() && !isError())
         {
             produceContent();
             content = nextNonSentinelContent();
@@ -602,6 +602,8 @@ public class HttpInput extends ServletInputStream implements Runnable
             {
                 Throwable failure = isError() ? _state.getError() : new EOFException("Content after EOF");
                 content.failed(failure);
+                if (_content == content)
+                    _content = null;
                 return false;
             }
             else
@@ -616,10 +618,23 @@ public class HttpInput extends ServletInputStream implements Runnable
                 if (LOG.isDebugEnabled())
                     LOG.debug("{} addContent {}",this,content);
 
-                if (nextInterceptedContent()!=null)
-                    return wakeup();
-                else
-                    return false;
+                try
+                {
+                    if (nextInterceptedContent()!=null)
+                        return wakeup();
+                    else
+                        return false;
+                }
+                catch (Throwable x)
+                {
+                    // The content is retained by this input and will be
+                    // completed exactly once when it is consumed or recycled,
+                    // so the failure (eg bad gzip content) must not be thrown
+                    // back to the producer, which would also complete it.
+                    if (LOG.isDebugEnabled())
+                        LOG.debug("", x);
+                    return failed(x);
+                }
             }
         }
     }

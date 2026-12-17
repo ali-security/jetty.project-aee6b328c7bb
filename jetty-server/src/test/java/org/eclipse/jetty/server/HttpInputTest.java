@@ -23,18 +23,31 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.nullValue;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.EOFException;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.Queue;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeoutException;
+import java.util.zip.ZipException;
 
 import javax.servlet.ReadListener;
+import javax.servlet.ServletException;
+import javax.servlet.http.HttpServletRequest;
+import javax.servlet.http.HttpServletResponse;
 
+import org.eclipse.jetty.http.HttpTester;
+import org.eclipse.jetty.io.ArrayByteBufferPool;
+import org.eclipse.jetty.io.LeakTrackingByteBufferPool;
+import org.eclipse.jetty.server.handler.AbstractHandler;
+import org.eclipse.jetty.server.handler.gzip.GzipHandler;
+import org.eclipse.jetty.server.handler.gzip.GzipHttpInputInterceptor;
 import org.eclipse.jetty.util.BufferUtil;
+import org.eclipse.jetty.util.IO;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -529,5 +542,158 @@ public class HttpInputTest
         assertThat(_history.poll(), equalTo("Content succeeded EF"));
         assertThat(_history.poll(), equalTo("Content succeeded GH"));
         assertThat(_history.poll(), nullValue());
+    }
+
+    @Test
+    public void testBadGzipContentIsCompletedOnlyOnce() throws Exception
+    {
+        _in.addInterceptor(new GzipHttpInputInterceptor(null, 1024));
+        TContent content = new TContent("not gzip content");
+
+        // Simulate a producer (eg HTTP2Stream.notifyData) that
+        // fails the content if adding it to the input throws.
+        try
+        {
+            _in.addContent(content);
+        }
+        catch (Throwable x)
+        {
+            content.failed(x);
+        }
+
+        // The bad content is still retained by the input, so it must not be completed yet.
+        assertThat(_history.poll(), nullValue());
+        assertTrue(_in.isError());
+
+        // The bad content is completed exactly once when consumed and recycled.
+        assertFalse(_in.consumeAll());
+        _in.recycle();
+        assertThat(_history.poll(), equalTo("Content succeeded not gzip content"));
+        assertThat(_history.poll(), nullValue());
+    }
+
+    @Test
+    public void testBadGzipContentFailsRead() throws Exception
+    {
+        _in.addInterceptor(new GzipHttpInputInterceptor(null, 1024));
+        _fillAndParseSimulate.offer("not gzip content");
+
+        IOException failure = assertThrows(IOException.class, () -> _in.read());
+        assertThat(failure.getCause(), instanceOf(RuntimeException.class));
+        assertThat(failure.getCause().getCause(), instanceOf(ZipException.class));
+        assertTrue(_in.isFinished());
+        assertTrue(_in.isError());
+
+        assertThat(_history.poll(), equalTo("produceContent 1"));
+        assertThat(_history.poll(), equalTo("Content succeeded not gzip content"));
+        assertThat(_history.poll(), nullValue());
+
+        // The bad content is not completed again when recycled.
+        _in.recycle();
+        assertThat(_history.poll(), nullValue());
+    }
+
+    @Test
+    public void testFailedContentIsNotRetained() throws Exception
+    {
+        TContent content = new TContent("AB");
+        _in.addContent(content);
+        assertTrue(_in.hasContent());
+
+        _in.failed(new TimeoutException());
+
+        // The Content is offered again once the input is in error, so it is failed,
+        // which releases its buffer.  A failed Content must not be retained as the
+        // current content of the input.
+        assertFalse(_in.addContent(content));
+        assertThat(_history.poll(), equalTo("Content failed AB"));
+        assertThat(_history.poll(), nullValue());
+        assertFalse(_in.hasContent());
+    }
+
+    @Test
+    public void testFailedContentIsNotReleasedTwice() throws Exception
+    {
+        TContent content = new TContent("AB");
+        _in.addContent(content);
+        _in.failed(new TimeoutException());
+
+        assertFalse(_in.addContent(content));
+        assertThat(_history.poll(), equalTo("Content failed AB"));
+
+        // Recycling must not fail (and so release) the same Content a second time:
+        // an unmatched release hands a pooled buffer that is still in use back to
+        // the pool, corrupting and/or sharing data between requests.
+        _in.recycle();
+        assertThat("content released twice", _history.poll(), nullValue());
+    }
+
+    @Test
+    public void testNoContentProducedAfterError() throws Exception
+    {
+        _fillAndParseSimulate.offer("AB");
+        _in.failed(new TimeoutException());
+
+        // Once in error, no attempt is made to produce more content: the error is
+        // thrown rather than looping over content that can no longer be intercepted.
+        IOException e = assertThrows(IOException.class, ()->_in.read());
+        assertThat(e.getCause(), instanceOf(TimeoutException.class));
+
+        assertThat(_history.poll(), nullValue());
+    }
+
+    @Test
+    public void testBadGzipRequestContentIsNotReleasedTwice() throws Exception
+    {
+        LeakTrackingByteBufferPool bufferPool = new LeakTrackingByteBufferPool(new ArrayByteBufferPool());
+        Server server = new Server();
+        LocalConnector connector = new LocalConnector(server, null, null, bufferPool, -1, new HttpConnectionFactory());
+        server.addConnector(connector);
+
+        GzipHandler gzipHandler = new GzipHandler();
+        gzipHandler.setInflateBufferSize(4096);
+        gzipHandler.setHandler(new AbstractHandler()
+        {
+            @Override
+            public void handle(String target, Request baseRequest, HttpServletRequest request, HttpServletResponse response)
+                throws IOException, ServletException
+            {
+                baseRequest.setHandled(true);
+                response.setContentType("text/plain");
+                IO.copy(request.getInputStream(), response.getOutputStream());
+            }
+        });
+        server.setHandler(gzipHandler);
+        server.start();
+
+        try
+        {
+            // Content-Encoding says gzip, but the body is not gzip at all.
+            byte[] bytes = "this is not gzip content, not even a little bit".getBytes(StandardCharsets.UTF_8);
+
+            HttpTester.Request request = HttpTester.newRequest();
+            request.setMethod("POST");
+            request.setURI("/echo");
+            request.setVersion("HTTP/1.1");
+            request.setHeader("Host", "tester");
+            request.setHeader("Content-Type", "text/plain");
+            request.setHeader("Content-Encoding", "gzip");
+            request.setContent(bytes);
+
+            HttpTester.Response response = HttpTester.parseResponse(connector.getResponse(request.generate()));
+
+            assertNotNull(response);
+            assertTrue(response.getStatus() >= 400, "status " + response.getStatus());
+
+            // The content that could not be inflated must be released exactly once.  An
+            // unmatched release means a pooled buffer was handed back while still in use,
+            // corrupting and/or sharing data between requests.
+            assertThat("leaked acquires", bufferPool.getLeakedAcquires(), equalTo(0L));
+            assertThat("leaked releases", bufferPool.getLeakedReleases(), equalTo(0L));
+        }
+        finally
+        {
+            server.stop();
+        }
     }
 }
