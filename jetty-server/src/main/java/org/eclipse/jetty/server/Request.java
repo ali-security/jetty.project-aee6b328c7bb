@@ -497,46 +497,8 @@ public class Request implements HttpServletRequest
     {
         try
         {
-            int maxFormContentSize = -1;
-            int maxFormKeys = -1;
-
-            if (_context != null)
-            {
-                maxFormContentSize = _context.getContextHandler().getMaxFormContentSize();
-                maxFormKeys = _context.getContextHandler().getMaxFormKeys();
-            }
-
-            if (maxFormContentSize < 0)
-            {
-                Object obj = _channel.getServer().getAttribute("org.eclipse.jetty.server.Request.maxFormContentSize");
-                if (obj == null)
-                    maxFormContentSize = 200000;
-                else if (obj instanceof Number)
-                {
-                    Number size = (Number)obj;
-                    maxFormContentSize = size.intValue();
-                }
-                else if (obj instanceof String)
-                {
-                    maxFormContentSize = Integer.parseInt((String)obj);
-                }
-            }
-
-            if (maxFormKeys < 0)
-            {
-                Object obj = _channel.getServer().getAttribute("org.eclipse.jetty.server.Request.maxFormKeys");
-                if (obj == null)
-                    maxFormKeys = 1000;
-                else if (obj instanceof Number)
-                {
-                    Number keys = (Number)obj;
-                    maxFormKeys = keys.intValue();
-                }
-                else if (obj instanceof String)
-                {
-                    maxFormKeys = Integer.parseInt((String)obj);
-                }
-            }
+            int maxFormContentSize = lookupMaxFormContentSize();
+            int maxFormKeys = lookupMaxFormKeys();
 
             int contentLength = getContentLength();
             if (contentLength > maxFormContentSize && maxFormContentSize > 0)
@@ -554,6 +516,85 @@ public class Request implements HttpServletRequest
             LOG.debug(e);
             throw new RuntimeIOException(e);
         }
+    }
+
+    /* ------------------------------------------------------------ */
+    /**
+     * Look up the maximum size, in bytes, of the form content that may be buffered in memory.
+     * <p>
+     * The value is taken from the {@link ContextHandler#getMaxFormContentSize()} of the context
+     * (if any and not negative), else from the "org.eclipse.jetty.server.Request.maxFormContentSize"
+     * {@link Server} attribute, else it defaults to 200000.
+     *
+     * @return the maximum form content size, or a negative value for no limit
+     */
+    private int lookupMaxFormContentSize()
+    {
+        int maxFormContentSize = -1;
+
+        if (_context != null)
+            maxFormContentSize = _context.getContextHandler().getMaxFormContentSize();
+
+        if (maxFormContentSize < 0)
+        {
+            Object obj = lookupServerAttribute("org.eclipse.jetty.server.Request.maxFormContentSize");
+            if (obj == null)
+                maxFormContentSize = 200000;
+            else if (obj instanceof Number)
+            {
+                Number size = (Number)obj;
+                maxFormContentSize = size.intValue();
+            }
+            else if (obj instanceof String)
+            {
+                maxFormContentSize = Integer.parseInt((String)obj);
+            }
+        }
+
+        return maxFormContentSize;
+    }
+
+    /* ------------------------------------------------------------ */
+    /**
+     * Look up the maximum number of form keys (or multipart parts) that may be parsed.
+     * <p>
+     * The value is taken from the {@link ContextHandler#getMaxFormKeys()} of the context
+     * (if any and not negative), else from the "org.eclipse.jetty.server.Request.maxFormKeys"
+     * {@link Server} attribute, else it defaults to 1000.
+     *
+     * @return the maximum number of form keys, or a negative value for no limit
+     */
+    private int lookupMaxFormKeys()
+    {
+        int maxFormKeys = -1;
+
+        if (_context != null)
+            maxFormKeys = _context.getContextHandler().getMaxFormKeys();
+
+        if (maxFormKeys < 0)
+        {
+            Object obj = lookupServerAttribute("org.eclipse.jetty.server.Request.maxFormKeys");
+            if (obj == null)
+                maxFormKeys = 1000;
+            else if (obj instanceof Number)
+            {
+                Number keys = (Number)obj;
+                maxFormKeys = keys.intValue();
+            }
+            else if (obj instanceof String)
+            {
+                maxFormKeys = Integer.parseInt((String)obj);
+            }
+        }
+
+        return maxFormKeys;
+    }
+
+    /* ------------------------------------------------------------ */
+    private Object lookupServerAttribute(String name)
+    {
+        Server server = _channel == null ? null : _channel.getServer();
+        return server == null ? null : server.getAttribute(name);
     }
 
     /* ------------------------------------------------------------ */
@@ -2336,9 +2377,13 @@ public class Request implements HttpServletRequest
             if (config == null)
                 throw new IllegalStateException("No multipart config for servlet");
 
+            int maxFormContentSize = lookupMaxFormContentSize();
+            int maxFormKeys = lookupMaxFormKeys();
+
             _multiParts = newMultiParts(getInputStream(),
                                        getContentType(), config,
-                                       (_context != null?(File)_context.getAttribute("javax.servlet.context.tempdir"):null));
+                                       (_context != null?(File)_context.getAttribute("javax.servlet.context.tempdir"):null),
+                                       maxFormKeys);
 
             setAttribute(__MULTIPARTS, _multiParts);
             Collection<Part> parts = _multiParts.getParts(); //causes parsing
@@ -2347,6 +2392,10 @@ public class Request implements HttpServletRequest
             Part charsetPart = _multiParts.getPart("_charset_");
             if(charsetPart != null)
             {
+                // The _charset_ part is read into memory, whether or not it has a filename.
+                if (maxFormContentSize >= 0 && charsetPart.getSize() > maxFormContentSize)
+                    throw new IllegalStateException("Form is larger than max length " + maxFormContentSize);
+
                 try (InputStream is = charsetPart.getInputStream())
                 {
                     ByteArrayOutputStream os = new ByteArrayOutputStream();
@@ -2373,11 +2422,16 @@ public class Request implements HttpServletRequest
             else
                 defaultCharset = StandardCharsets.UTF_8;
             
+            long formContentSize = 0;
             ByteArrayOutputStream os = null;
             for (Part p:parts)
             {
                 if (p.getSubmittedFileName() == null)
                 {
+                    formContentSize = Math.addExact(formContentSize, p.getSize());
+                    if (maxFormContentSize >= 0 && formContentSize > maxFormContentSize)
+                        throw new IllegalStateException("Form is larger than max length " + maxFormContentSize);
+
                     // Servlet Spec 3.0 pg 23, parts without filename must be put into params.
                     String charset = null;
                     if (p.getContentType() != null)
@@ -2403,7 +2457,7 @@ public class Request implements HttpServletRequest
     }
 
     
-    private MultiParts newMultiParts(ServletInputStream inputStream, String contentType, MultipartConfigElement config, Object object) throws IOException
+    private MultiParts newMultiParts(ServletInputStream inputStream, String contentType, MultipartConfigElement config, Object object, int maxParts) throws IOException
     {
         MultiPartFormDataCompliance compliance = getHttpChannel().getHttpConfiguration().getMultipartFormDataCompliance();
         if(LOG.isDebugEnabled())
@@ -2413,12 +2467,12 @@ public class Request implements HttpServletRequest
         {
             case RFC7578:
                 return new MultiParts.MultiPartsHttpParser(getInputStream(), getContentType(), config,
-                        (_context != null?(File)_context.getAttribute("javax.servlet.context.tempdir"):null), this);
+                        (_context != null?(File)_context.getAttribute("javax.servlet.context.tempdir"):null), this, maxParts);
                 
             case LEGACY: 
             default:
                 return new MultiParts.MultiPartsUtilParser(getInputStream(), getContentType(), config,
-                    (_context != null?(File)_context.getAttribute("javax.servlet.context.tempdir"):null), this);
+                    (_context != null?(File)_context.getAttribute("javax.servlet.context.tempdir"):null), this, maxParts);
                         
         }
     }

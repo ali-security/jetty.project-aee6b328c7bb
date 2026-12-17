@@ -34,6 +34,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileReader;
@@ -44,6 +45,7 @@ import java.io.UnsupportedEncodingException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.Enumeration;
 import java.util.List;
 import java.util.Locale;
@@ -80,6 +82,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 public class RequestTest
 {
@@ -303,6 +307,385 @@ public class RequestTest
 
         String responses=_connector.getResponse(request);
         assertTrue(responses.startsWith("HTTP/1.1 200"));
+    }
+
+    @Test
+    public void testMultiPartTooManyPartsLegacy() throws Exception
+    {
+        //A default configured server must not allow an unbounded number of parts.
+        assertMultiPartRejected(MultiPartFormDataCompliance.LEGACY,
+            createMultiPartBody(1001, 8, null),
+            "Form with too many parts [1001 > 1000]");
+    }
+
+    @Test
+    public void testMultiPartTooManyPartsRfc7578() throws Exception
+    {
+        //A default configured server must not allow an unbounded number of parts.
+        assertMultiPartRejected(MultiPartFormDataCompliance.RFC7578,
+            createMultiPartBody(1001, 8, null),
+            "Form with too many parts [1001 > 1000]");
+    }
+
+    @ParameterizedTest
+    @EnumSource(MultiPartFormDataCompliance.class)
+    public void testMultiPartTooManyPartsServerAttribute(MultiPartFormDataCompliance compliance) throws Exception
+    {
+        _server.setAttribute("org.eclipse.jetty.server.Request.maxFormKeys", 3);
+        //The parsing stops at the first part over the limit, it does not parse all the parts first.
+        assertMultiPartRejected(compliance,
+            createMultiPartBody(5, 8, null),
+            "Form with too many parts [4 > 3]");
+    }
+
+    @ParameterizedTest
+    @EnumSource(MultiPartFormDataCompliance.class)
+    public void testMultiPartTooManyPartsContextHandler(MultiPartFormDataCompliance compliance) throws Exception
+    {
+        _server.stop();
+        ContextHandler contextHandler = new ContextHandler();
+        contextHandler.setContextPath("/");
+        contextHandler.setMaxFormKeys(3);
+        contextHandler.setHandler(_handler);
+        _server.setHandler(contextHandler);
+        _server.start();
+
+        assertMultiPartRejected(compliance,
+            createMultiPartBody(5, 8, null),
+            "Form with too many parts [4 > 3]");
+    }
+
+    @ParameterizedTest
+    @EnumSource(MultiPartFormDataCompliance.class)
+    public void testMultiPartNoPartsAllowed(MultiPartFormDataCompliance compliance) throws Exception
+    {
+        _server.setAttribute("org.eclipse.jetty.server.Request.maxFormKeys", 0);
+        assertMultiPartRejected(compliance,
+            createMultiPartBody(1, 8, null),
+            "Form with too many parts [1 > 0]");
+    }
+
+    @ParameterizedTest
+    @EnumSource(MultiPartFormDataCompliance.class)
+    public void testMultiPartPartsUpToMaxPartsAllowed(MultiPartFormDataCompliance compliance) throws Exception
+    {
+        _server.setAttribute("org.eclipse.jetty.server.Request.maxFormKeys", 3);
+        assertMultiPartAccepted(compliance, createMultiPartBody(3, 8, null), 3);
+    }
+
+    @ParameterizedTest
+    @EnumSource(MultiPartFormDataCompliance.class)
+    public void testMultiPartUnlimitedParts(MultiPartFormDataCompliance compliance) throws Exception
+    {
+        _server.setAttribute("org.eclipse.jetty.server.Request.maxFormKeys", -1);
+        assertMultiPartAccepted(compliance, createMultiPartBody(1500, 8, null), 1500);
+    }
+
+    @Test
+    public void testMultiPartTooManyPartsLegacyQuotedPrintable() throws Exception
+    {
+        //The LEGACY parser decodes quoted-printable content before it looks for the delimiters,
+        //so only the first delimiter of this content is in the clear.
+        _server.setAttribute("org.eclipse.jetty.server.Request.maxFormKeys", 3);
+        assertMultiPartRejected(MultiPartFormDataCompliance.LEGACY,
+            createEncodedMultiPartBody(5, "quoted-printable"),
+            "Form with too many parts [4 > 3]");
+    }
+
+    @Test
+    public void testMultiPartTooManyPartsLegacyBase64() throws Exception
+    {
+        //The LEGACY parser decodes base64 content before it looks for the delimiters,
+        //so only the first delimiter of this content is in the clear.
+        _server.setAttribute("org.eclipse.jetty.server.Request.maxFormKeys", 3);
+        assertMultiPartRejected(MultiPartFormDataCompliance.LEGACY,
+            createEncodedMultiPartBody(5, "base64"),
+            "Form with too many parts [4 > 3]");
+    }
+
+    @ParameterizedTest
+    @EnumSource(MultiPartFormDataCompliance.class)
+    public void testMultiPartsDefaultMaxParts(MultiPartFormDataCompliance compliance) throws Exception
+    {
+        //The MultiParts constructors without maxParts must default to a bounded number of parts.
+        final File tmpDir = MavenTestingUtils.getTargetTestingDir("multipart-limits");
+        FS.ensureEmpty(tmpDir);
+        _handler._checker = new RequestTester()
+        {
+            @Override
+            public boolean check(HttpServletRequest request, HttpServletResponse response) throws IOException
+            {
+                MultipartConfigElement config = new MultipartConfigElement(tmpDir.getAbsolutePath(), -1, -1, 1024 * 1024);
+                String contentType = "multipart/form-data; boundary=\"AaB03x\"";
+                InputStream in = new ByteArrayInputStream(createMultiPartBody(1001, 8, null).getBytes(StandardCharsets.ISO_8859_1));
+                MultiParts multiParts = null;
+                try
+                {
+                    //The MultiParts constructors parse the content.
+                    multiParts = compliance == MultiPartFormDataCompliance.RFC7578
+                        ? new MultiParts.MultiPartsHttpParser(in, contentType, config, tmpDir, (Request)request)
+                        : new MultiParts.MultiPartsUtilParser(in, contentType, config, tmpDir, (Request)request);
+                    multiParts.getParts();
+                    return false;
+                }
+                catch (IllegalStateException e)
+                {
+                    assertThat(e.getMessage(), containsString("Form with too many parts [1001 > 1000]"));
+                    return true;
+                }
+                finally
+                {
+                    if (multiParts != null)
+                        multiParts.close();
+                }
+            }
+        };
+
+        String responses = _connector.getResponse("GET / HTTP/1.1\r\n" +
+            "Host: whatever\r\n" +
+            "Connection: close\r\n" +
+            "\r\n");
+        assertThat(responses, startsWith("HTTP/1.1 200"));
+    }
+
+    @ParameterizedTest
+    @EnumSource(MultiPartFormDataCompliance.class)
+    public void testMultiPartFormTooLarge(MultiPartFormDataCompliance compliance) throws Exception
+    {
+        //A default configured server must not buffer an unbounded amount of form content in memory.
+        assertMultiPartRejected(compliance,
+            createMultiPartBody(3, 100 * 1024, null),
+            "Form is larger than max length 200000");
+    }
+
+    @Test
+    public void testMultiPartFormTooLargeServerAttribute() throws Exception
+    {
+        _server.setAttribute("org.eclipse.jetty.server.Request.maxFormContentSize", 100);
+        assertMultiPartRejected(MultiPartFormDataCompliance.RFC7578,
+            createMultiPartBody(2, 80, null),
+            "Form is larger than max length 100");
+    }
+
+    @ParameterizedTest
+    @EnumSource(MultiPartFormDataCompliance.class)
+    public void testMultiPartCharsetPartTooLarge(MultiPartFormDataCompliance compliance) throws Exception
+    {
+        //The _charset_ part is read into memory, even when it has a filename.
+        StringBuilder value = new StringBuilder();
+        for (int i = 0; i < 300 * 1024; i++)
+        {
+            value.append('x');
+        }
+        String body = "--AaB03x\r\n" +
+            "content-disposition: form-data; name=\"_charset_\"; filename=\"charset.txt\"\r\n" +
+            "\r\n" +
+            value + "\r\n" +
+            "--AaB03x--\r\n";
+        assertMultiPartRejected(compliance, body, "Form is larger than max length 200000");
+    }
+
+    @ParameterizedTest
+    @EnumSource(MultiPartFormDataCompliance.class)
+    public void testMultiPartLargeFilePartNotRejected(MultiPartFormDataCompliance compliance) throws Exception
+    {
+        //Only parts without a filename are buffered into the parameter map, so a large
+        //file upload must still be accepted even though it exceeds maxFormContentSize.
+        final File tmpDir = MavenTestingUtils.getTargetTestingDir("multipart-limits");
+        FS.ensureEmpty(tmpDir);
+
+        _connector.getBean(HttpConnectionFactory.class).getHttpConfiguration()
+            .setMultiPartFormDataCompliance(compliance);
+
+        _handler._checker = new RequestTester()
+        {
+            @Override
+            public boolean check(HttpServletRequest request, HttpServletResponse response) throws IOException
+            {
+                request.setAttribute(Request.__MULTIPART_CONFIG_ELEMENT,
+                    new MultipartConfigElement(tmpDir.getAbsolutePath(), -1, -1, 1024 * 1024));
+                try
+                {
+                    Part part = request.getPart("field0");
+                    assertNotNull(part);
+                    assertThat(part.getSubmittedFileName(), is("upload0"));
+                    assertThat(part.getSize(), is(300L * 1024L));
+                    return true;
+                }
+                catch (ServletException e)
+                {
+                    return false;
+                }
+            }
+        };
+
+        String responses = _connector.getResponse(multiPartRequest(createMultiPartBody(1, 300 * 1024, "upload")));
+        assertThat(responses, startsWith("HTTP/1.1 200"));
+    }
+
+    /**
+     * Send a multipart body to the default {@link RequestHandler} and assert that
+     * {@code request.getParts()} refuses it with an {@link IllegalStateException} whose
+     * message contains {@code expectedMessage}.
+     * <p>
+     * Note the {@link RequestHandler} inversion: it answers 500 unless the checker returns
+     * true, so the checker returns true only when the expected rejection happened.
+     */
+    private void assertMultiPartRejected(MultiPartFormDataCompliance compliance, String body, final String expectedMessage) throws Exception
+    {
+        final File tmpDir = MavenTestingUtils.getTargetTestingDir("multipart-limits");
+        FS.ensureEmpty(tmpDir);
+
+        _connector.getBean(HttpConnectionFactory.class).getHttpConfiguration()
+            .setMultiPartFormDataCompliance(compliance);
+
+        _handler._checker = new RequestTester()
+        {
+            @Override
+            public boolean check(HttpServletRequest request, HttpServletResponse response) throws IOException
+            {
+                request.setAttribute(Request.__MULTIPART_CONFIG_ELEMENT,
+                    new MultipartConfigElement(tmpDir.getAbsolutePath(), -1, -1, 1024 * 1024));
+                try
+                {
+                    request.getParts();
+                    //The limit was not enforced: fail the request so the test sees a 500.
+                    return false;
+                }
+                catch (IllegalStateException e)
+                {
+                    assertThat(e.getMessage(), containsString(expectedMessage));
+                    return true;
+                }
+                catch (ServletException e)
+                {
+                    return false;
+                }
+            }
+        };
+
+        String responses = _connector.getResponse(multiPartRequest(body));
+        assertThat(responses, startsWith("HTTP/1.1 200"));
+    }
+
+    /**
+     * Send a multipart body to the default {@link RequestHandler} and assert that
+     * {@code request.getParts()} returns {@code expectedParts} parts, and that their
+     * values are available as parameters.
+     */
+    private void assertMultiPartAccepted(MultiPartFormDataCompliance compliance, String body, final int expectedParts) throws Exception
+    {
+        final File tmpDir = MavenTestingUtils.getTargetTestingDir("multipart-limits");
+        FS.ensureEmpty(tmpDir);
+
+        _connector.getBean(HttpConnectionFactory.class).getHttpConfiguration()
+            .setMultiPartFormDataCompliance(compliance);
+
+        _handler._checker = new RequestTester()
+        {
+            @Override
+            public boolean check(HttpServletRequest request, HttpServletResponse response) throws IOException
+            {
+                request.setAttribute(Request.__MULTIPART_CONFIG_ELEMENT,
+                    new MultipartConfigElement(tmpDir.getAbsolutePath(), -1, -1, 1024 * 1024));
+                try
+                {
+                    assertThat(request.getParts().size(), is(expectedParts));
+                    assertThat(request.getParameter("field0"), is("xxxxxxxx"));
+                    assertThat(request.getParameter("field" + (expectedParts - 1)), is("xxxxxxxx"));
+                    return true;
+                }
+                catch (ServletException e)
+                {
+                    return false;
+                }
+            }
+        };
+
+        String responses = _connector.getResponse(multiPartRequest(body));
+        assertThat(responses, startsWith("HTTP/1.1 200"));
+    }
+
+    private String multiPartRequest(String body)
+    {
+        return "POST / HTTP/1.1\r\n" +
+            "Host: whatever\r\n" +
+            "Content-Type: multipart/form-data; boundary=\"AaB03x\"\r\n" +
+            "Content-Length: " + body.getBytes(StandardCharsets.ISO_8859_1).length + "\r\n" +
+            "Connection: close\r\n" +
+            "\r\n" +
+            body;
+    }
+
+    /**
+     * Build a multipart body with the AaB03x boundary.
+     *
+     * @param numParts the number of parts
+     * @param valueSize the size, in bytes, of the content of each part
+     * @param filenamePrefix if not null, each part gets a filename of {@code <prefix><index>},
+     * which keeps it out of the in-memory parameter map
+     * @return the multipart body
+     */
+    private static String createMultiPartBody(int numParts, int valueSize, String filenamePrefix)
+    {
+        StringBuilder value = new StringBuilder();
+        for (int i = 0; i < valueSize; i++)
+        {
+            value.append('x');
+        }
+
+        StringBuilder body = new StringBuilder();
+        for (int i = 0; i < numParts; i++)
+        {
+            body.append("--AaB03x\r\n")
+                .append("content-disposition: form-data; name=\"field").append(i).append("\"");
+            if (filenamePrefix != null)
+                body.append("; filename=\"").append(filenamePrefix).append(i).append("\"");
+            body.append("\r\n")
+                .append("\r\n")
+                .append(value)
+                .append("\r\n");
+        }
+        body.append("--AaB03x--\r\n");
+        return body.toString();
+    }
+
+    /**
+     * Build a multipart body with the AaB03x boundary in which only the first delimiter
+     * is in the clear: each of the following delimiters is encoded, with the given
+     * Content-Transfer-Encoding, in the content of the part that precedes it.
+     *
+     * @param numParts the number of parts
+     * @param transferEncoding either "base64" or "quoted-printable"
+     * @return the multipart body
+     */
+    private static String createEncodedMultiPartBody(int numParts, String transferEncoding)
+    {
+        StringBuilder body = new StringBuilder("--AaB03x\r\n");
+        for (int i = 0; i < numParts; i++)
+        {
+            String value = "value" + i;
+            String delimiter = (i == numParts - 1) ? "--AaB03x--" : "--AaB03x";
+            body.append("content-disposition: form-data; name=\"field").append(i).append("\"\r\n")
+                .append("Content-Transfer-Encoding: ").append(transferEncoding).append("\r\n")
+                .append("\r\n");
+            if ("base64".equals(transferEncoding))
+            {
+                Base64.Encoder encoder = Base64.getEncoder();
+                body.append(encoder.encodeToString(value.getBytes(StandardCharsets.ISO_8859_1))).append("\r\n")
+                    .append(encoder.encodeToString(delimiter.getBytes(StandardCharsets.ISO_8859_1))).append("\r\n");
+            }
+            else
+            {
+                body.append(value).append("=0D=0A");
+                for (char c : delimiter.toCharArray())
+                {
+                    body.append(String.format("=%02X", (int)c));
+                }
+                body.append("=0D=0A");
+            }
+        }
+        return body.toString();
     }
 
     @Test
