@@ -1862,6 +1862,20 @@
     </profile>
   </profiles>
 
+  <pluginRepositories>
+    <pluginRepository>
+      <id>jenkins-releases</id>
+      <name>Jenkins Releases</name>
+      <url>https://repo.jenkins-ci.org/public/</url>
+      <releases>
+        <enabled>true</enabled>
+      </releases>
+      <snapshots>
+        <enabled>false</enabled>
+      </snapshots>
+    </pluginRepository>
+  </pluginRepositories>
+
   <issueManagement>
     <system>github</system>
     <url>https://github.com/eclipse/jetty.project/issues</url>

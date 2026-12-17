@@ -1,0 +1,293 @@
+name: seal-build
+
+# Upstream jetty 9.4.14 has no GitHub Actions CI; it built on Jenkins (Jenkinsfile:
+# jdk8 + jdk11 legs, maven 3.5, `mvn -V -B install -e`). The 9.4.14.v20181114 release
+# jars were built with JDK 11 (manifest Build-Jdk: 11; the root pom's jdk9 profile
+# compiles with --release 8), so this workflow builds and tests on JDK 11, scoped to
+# the jetty-server artifact (main, config and tests jars) plus the modules whose tests
+# cover the code paths later security fixes touch.
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Surefire -Dtest selector; empty runs the full suite"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    name: build (${{ matrix.leg }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # jetty-server and its upstream modules (util, jmx, io, http, xml, server)
+          # with their full test suites; produces the three released jars.
+          - leg: core
+            deps: ""
+            modules: jetty-server
+          # Modules downstream of jetty-server that cover patched paths
+          # (security, servlet, jaspi, client, proxy, servlets).
+          - leg: web
+            deps: jetty-security,jetty-servlet,jetty-jaspi,jetty-client,jetty-proxy,jetty-servlets
+            modules: jetty-security,jetty-servlet,jetty-jaspi,jetty-client,jetty-proxy,jetty-servlets
+          # http2 (HTTP2ServerTest), tests/test-http-client-transport (HttpClientLoadTest),
+          # session tests (SessionListenerTest) and tests/test-integration (RFC2616BaseTest).
+          - leg: integration
+            deps: tests,tests/test-webapps,tests/test-sessions,jetty-http2/http2-hpack,jetty-http2/http2-common,jetty-http2/http2-server,jetty-http2/http2-client,jetty-http2/http2-http-client-transport,jetty-alpn/jetty-alpn-java-client,jetty-alpn/jetty-alpn-java-server,jetty-alpn/jetty-alpn-server,tests/test-http-client-transport,tests/test-sessions/test-sessions-common,jetty-webapp,jetty-deploy,jetty-rewrite,apache-jsp,tests/test-webapps/test-webapp-rfc2616
+            modules: jetty-http2/http2-hpack,jetty-http2/http2-common,jetty-http2/http2-server,jetty-http2/http2-client,jetty-http2/http2-http-client-transport,tests/test-http-client-transport,tests/test-sessions/test-sessions-common,tests/test-integration
+    env:
+      MAVEN_VERSION: 3.9.4
+      MAVEN_OPTS: -Xms1g -Xmx3g -Djava.awt.headless=true
+      # Default the JVMs (Maven and the surefire forks) to TLSv1.2, the protocol of the
+      # release's primary JDK 8 Jenkins leg: under current JDK 11 updates' TLS 1.3 the
+      # jetty-client handshake-failure listener tests (HttpClientTLSTest,
+      # NeedWantClientAuthTest) race and fail a different test on every run.
+      JAVA_TOOL_OPTIONS: -Djdk.tls.client.protocols=TLSv1.2 -Djdk.tls.server.protocols=TLSv1.2
+      LC_ALL: C.UTF-8
+      LANG: C.UTF-8
+      TEST_FILTER: ${{ inputs.test-filter }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 11
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "11"
+          cache: maven
+
+      - name: Cache Maven ${{ env.MAVEN_VERSION }}
+        id: maven-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/apache-maven-${{ env.MAVEN_VERSION }}
+          key: maven-dist-${{ runner.os }}-${{ env.MAVEN_VERSION }}
+
+      - name: Install Maven ${{ env.MAVEN_VERSION }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -x "$HOME/apache-maven-${MAVEN_VERSION}/bin/mvn" ]; then
+            curl -fsSL --retry 5 --retry-all-errors "https://archive.apache.org/dist/maven/maven-3/${MAVEN_VERSION}/binaries/apache-maven-${MAVEN_VERSION}-bin.tar.gz" -o "$RUNNER_TEMP/maven.tar.gz"
+            tar xzf "$RUNNER_TEMP/maven.tar.gz" -C "$HOME"
+          fi
+          echo "$HOME/apache-maven-${MAVEN_VERSION}/bin" >> "$GITHUB_PATH"
+
+      - name: Install upstream modules without tests
+        if: matrix.deps != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          java -version
+          mvn -B -V -e clean install -pl "${{ matrix.deps }}" -am -DskipTests \
+            -Dmaven.javadoc.skip=true -Dcheckstyle.skip=true -Denforcer.skip=true -Dgpg.skip=true \
+            -Dlicense.skip=true -Dfindbugs.skip=true -Dspotbugs.skip=true -Dpmd.skip=true
+
+      - name: Build and test (mvn install)
+        shell: bash
+        run: |
+          set -euo pipefail
+          java -version
+          SKIPS=(-Dmaven.javadoc.skip=true -Dcheckstyle.skip=true -Denforcer.skip=true -Dgpg.skip=true
+                 -Dlicense.skip=true -Dfindbugs.skip=true -Dspotbugs.skip=true -Dpmd.skip=true)
+          AM=(-am)
+          if [ -n "${{ matrix.deps }}" ]; then AM=(); fi
+          FILTER=()
+          if [ -n "$TEST_FILTER" ]; then
+            FILTER=("-Dtest=$TEST_FILTER" -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=false)
+          fi
+          mvn -B -V -e install -fae -pl "${{ matrix.modules }}" "${AM[@]}" "${SKIPS[@]}" "${FILTER[@]}"
+
+      - name: Surefire summary (per-test skip reasons and totals)
+        if: always()
+        shell: python
+        run: |
+          import glob, os, re
+          import xml.etree.ElementTree as ET
+          tot = dict(tests=0, failures=0, errors=0, skipped=0)
+          permod = {}
+          skips, fails, flaky = [], [], []
+          for f in sorted(glob.glob('**/target/surefire-reports/TEST-*.xml', recursive=True)):
+              try:
+                  root = ET.parse(f).getroot()
+              except Exception as e:
+                  print('unparseable report', f, e)
+                  continue
+              mod = f.split('/target/')[0]
+              pm = permod.setdefault(mod, dict(tests=0, failures=0, errors=0, skipped=0))
+              for tc in root.iter('testcase'):
+                  cls, name = tc.get('classname'), tc.get('name')
+                  tot['tests'] += 1
+                  pm['tests'] += 1
+                  sk = tc.find('skipped')
+                  if sk is not None:
+                      tot['skipped'] += 1
+                      pm['skipped'] += 1
+                      skips.append((mod, cls, name, (sk.get('message') or '').strip()))
+                  if tc.find('failure') is not None:
+                      tot['failures'] += 1
+                      pm['failures'] += 1
+                  elif tc.find('error') is not None:
+                      tot['errors'] += 1
+                      pm['errors'] += 1
+                  elif tc.find('flakyFailure') is not None or tc.find('flakyError') is not None:
+                      flaky.append((mod, cls, name))
+                  for tag in ('failure', 'error'):
+                      el = tc.find(tag)
+                      if el is not None:
+                          fails.append((mod, cls, name, tag, (el.get('message') or '')[:300]))
+
+          SKIPPY = r'@Ignore|@Disabled|@EnabledOn|@DisabledOn|@EnabledIf|@DisabledIf|@Tag\("Stress|@Stress|@Slow|assume|Assume'
+
+          def find_source(mod, fqcn):
+              rel = fqcn.replace('.', '/') + '.java'
+              p = os.path.join(mod, 'src/test/java', rel)
+              if os.path.exists(p):
+                  return p
+              hits = glob.glob('**/src/test/java/' + rel, recursive=True)
+              return hits[0] if hits else None
+
+          def class_chain(mod, cls):
+              chain, fqcn = [], cls
+              while fqcn and len(chain) < 5:
+                  path = find_source(mod, fqcn)
+                  if not path:
+                      break
+                  lines = open(path, encoding='utf-8', errors='replace').read().splitlines()
+                  simple = fqcn.split('.')[-1].split('$')[0]
+                  chain.append((simple, lines))
+                  text = '\n'.join(lines)
+                  m = re.search(r'class\s+' + simple + r'\b[^{]*?\bextends\s+(\w+)', text)
+                  if not m:
+                      break
+                  sup = m.group(1)
+                  imp = re.search(r'import\s+([\w.]+\.' + sup + r')\s*;', text)
+                  fqcn = imp.group(1) if imp else fqcn.rsplit('.', 1)[0] + '.' + sup
+              return chain
+
+          def source_reason(mod, cls, name):
+              # JUnit 5 parameterized display names look like testX{Scenario}[3]
+              base = re.sub(r'[\[({].*$', '', name or '')
+              out = []
+              chain = class_chain(mod, (cls or '').split('$')[0])
+              for simple, lines in chain:
+                  for i, l in enumerate(lines):
+                      if re.match(r'\s*@(Ignore|Disabled|EnabledOn|DisabledOn|Stress|Slow|Tag)', l) and 'class ' in ''.join(lines[i:i+4]):
+                          out.append('%s class-level: %s' % (simple, l.strip()))
+              def stmt(lines, k):
+                  # the statement starting at line k (joins a call split over lines) plus
+                  # the comment line directly above it, if any
+                  s = lines[k].strip()
+                  n = k + 1
+                  while not s.rstrip().endswith((';', '{', ')')) and n < len(lines) and n < k + 4:
+                      s += ' ' + lines[n].strip()
+                      n += 1
+                  if k > 0 and lines[k-1].strip().startswith('//'):
+                      s = lines[k-1].strip() + ' ' + s
+                  return s[:220]
+
+              for simple, lines in chain:
+                  found = False
+                  for i, l in enumerate(lines):
+                      if re.search(r'void\s+' + re.escape(base) + r'\s*\(', l):
+                          found = True
+                          end = i + 1
+                          while end < len(lines) and end < i + 60 and '@Test' not in lines[end] and '@ParameterizedTest' not in lines[end]:
+                              end += 1
+                          for k in range(max(0, i-5), end):
+                              if re.search(SKIPPY, lines[k]):
+                                  out.append('%s: %s' % (simple, stmt(lines, k)))
+                          # follow helper methods called from the test body (e.g. init(transport)),
+                          # up to three calls deep, in the test class and its superclasses
+                          visited = {base}
+                          def follow(body, depth):
+                              if depth > 3:
+                                  return
+                              for h in sorted(set(re.findall(r'\b(\w+)\s*\(', body)) - visited):
+                                  visited.add(h)
+                                  for hsimple, hlines in chain:
+                                      for j, hl in enumerate(hlines):
+                                          if re.search(r'(private|protected|public)\s+(static\s+)?[\w<>\[\]]+\s+' + re.escape(h) + r'\s*\(', hl) and 'abstract' not in hl:
+                                              hend = j + 1
+                                              while hend < len(hlines) and hend < j + 80 and not re.match(r'    \}\s*$', hlines[hend]):
+                                                  hend += 1
+                                              for k in range(j, hend):
+                                                  if re.search(r'assume|Assume', hlines[k]):
+                                                      out.append('helper %s.%s: %s' % (hsimple, h, stmt(hlines, k)))
+                                              follow('\n'.join(hlines[j+1:hend]), depth + 1)
+                          follow('\n'.join(lines[i:end]), 1)
+                          break
+                  if found:
+                      break
+              seen, uniq = set(), []
+              for r in out:
+                  if r not in seen:
+                      seen.add(r)
+                      uniq.append(r)
+              return uniq
+
+          print('=' * 72)
+          print('PER-MODULE TEST RESULTS')
+          for mod, pm in sorted(permod.items()):
+              print('  %-60s run=%d passed=%d failures=%d errors=%d skipped=%d'
+                    % (mod, pm['tests'], pm['tests'] - pm['failures'] - pm['errors'] - pm['skipped'],
+                       pm['failures'], pm['errors'], pm['skipped']))
+          print('=' * 72)
+          print('SKIPPED TESTS (%d) - one line per test class and reason: class [module] methods[parameter indices] => reason (surefire message and the source lines that skip it)' % len(skips))
+          groups = {}
+          for mod, cls, name, msg in skips:
+              base = re.sub(r'[\[({].*$', '', name or '')
+              idx = re.findall(r'\[(\d+)\]$', name or '')
+              msg = msg.split('\n')[0]
+              if (msg.startswith('public void ') or msg.startswith('class ')) and msg.endswith('is @Disabled'):
+                  msg = '@Disabled'
+              msg = msg[:160]
+              key = (mod, cls, base, msg)
+              g = groups.setdefault(key, [])
+              if idx:
+                  g.append(idx[0])
+          # one line per test class and reason, listing the methods (and parameter indices) it skips
+          lines_out = {}
+          for (mod, cls, base, msg), idxs in groups.items():
+              reasons = source_reason(mod, cls, base)
+              parts = []
+              if msg:
+                  parts.append('message: ' + msg)
+              parts += reasons
+              if not parts:
+                  parts.append('UNRESOLVED (no message and no @Disabled/@Ignore/Assume found in source)')
+              key = (mod, cls.split('.')[-1], ' | '.join(parts))
+              meth = base + (('[%s]' % ','.join(idxs)) if idxs else '')
+              lines_out.setdefault(key, []).append(meth)
+          for (mod, simple, reason), meths in lines_out.items():
+              print('SKIPPED: %s [%s] %s => %s' % (simple, mod, ', '.join(meths), reason))
+          # h2spec conformance cases (h2spec-maven-plugin in http2-server) excluded in its pom
+          h2pom = 'jetty-http2/http2-server/pom.xml'
+          if os.path.isdir('jetty-http2/http2-server/target'):
+              ptxt = open(h2pom, encoding='utf-8').read()
+              why = re.findall(r'<!--\s*(Seal:.*?)\s*-->\s*<excludeSpec>', ptxt)
+              for i, spec in enumerate(re.findall(r'<excludeSpec>(.*?)</excludeSpec>', ptxt)):
+                  print('SKIPPED: h2spec case [jetty-http2/http2-server] %s => excludeSpecs in %s: %s' % (spec, h2pom, why[i] if i < len(why) else ''))
+          print('=' * 72)
+          for mod, cls, name, tag, msg in fails:
+              print('%s: %s#%s [%s] %s' % (tag.upper(), cls, name, mod, msg))
+          for mod, cls, name in flaky:
+              print('FLAKY (failed, then passed on surefire rerun): %s#%s [%s]' % (cls, name, mod))
+          passed = tot['tests'] - tot['failures'] - tot['errors'] - tot['skipped']
+          print('TOTAL: run=%d passed=%d failures=%d errors=%d skipped=%d'
+                % (tot['tests'], passed, tot['failures'], tot['errors'], tot['skipped']))
+
+      - name: Upload jetty-server jars
+        if: matrix.leg == 'core'
+        uses: actions/upload-artifact@v4
+        with:
+          name: jetty-server
+          path: |
+            jetty-server/target/jetty-server-9.4.14.v20181114.jar
+            jetty-server/target/jetty-server-9.4.14.v20181114-config.jar
+            jetty-server/target/jetty-server-9.4.14.v20181114-tests.jar
+          if-no-files-found: error

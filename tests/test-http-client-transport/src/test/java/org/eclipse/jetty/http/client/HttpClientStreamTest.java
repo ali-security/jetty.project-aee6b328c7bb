@@ -1075,9 +1075,19 @@ public class HttpClientStreamTest extends AbstractTest<TransportScenario>
         InputStreamContentProvider content = new InputStreamContentProvider(stream);
 
         final CountDownLatch completeLatch = new CountDownLatch(1);
+        // Connect to a just-closed loopback port so the connect fails fast with "connection refused".
+        // The original target 0.0.0.1 no longer fails immediately on Linux >= 5.3 kernels (the
+        // connect hangs until the client connect timeout), which made this test time out.
         String uri = "http://0.0.0.1";
         if(scenario.getNetworkConnectorLocalPort().isPresent())
-            uri += ":" + scenario.getNetworkConnectorLocalPort().get();
+        {
+            int closedPort;
+            try (java.net.ServerSocket probe = new java.net.ServerSocket(0))
+            {
+                closedPort = probe.getLocalPort();
+            }
+            uri = "http://127.0.0.1:" + closedPort;
+        }
         scenario.client.newRequest(uri)
                 .scheme(scenario.getScheme())
                 .content(content)
