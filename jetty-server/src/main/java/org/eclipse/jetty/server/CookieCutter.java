@@ -136,6 +136,7 @@ public class CookieCutter
             boolean inQuoted=false;
             boolean quoted=false;
             boolean escaped=false;
+            boolean reject=false;
             int tokenstart=-1;
             int tokenend=-1;
             for (int i = 0, length = hdr.length(); i <= length; i++)
@@ -151,7 +152,12 @@ public class CookieCutter
                     {
                         escaped=false;
                         if (c>0)
+                        {
+                            // CVE-2023-26049: an escaped ';' is still a ';' within the quoted section
+                            if (c==';' && _compliance==CookieCompliance.RFC6265)
+                                reject=true;
                             unquoted.append(c);
+                        }
                         else
                         {
                             unquoted.setLength(0);
@@ -174,8 +180,18 @@ public class CookieCutter
                             escaped = true;
                             continue;
 
+                        case ';':
+                            // CVE-2023-26049: a ';' is not a valid RFC6265 cookie-octet, even when quoted.
+                            // Allowing it would let this cookie absorb (and so expose the values of) the
+                            // cookies that follow it in the header, so the whole cookie is rejected.
+                            if (_compliance==CookieCompliance.RFC6265)
+                                reject=true;
+                            unquoted.append(c);
+                            continue;
+
                         case 0:
                             // unterminated quote, let's ignore quotes
+                            // (any rejection, e.g. for a ';' above, is kept so the rest of the header is not absorbed)
                             unquoted.setLength(0);
                             inQuoted = false;
                             i--;
@@ -260,6 +276,12 @@ public class CookieCutter
                                             }
                                         }
                                     }
+                                    else if (reject)
+                                    {
+                                        // CVE-2023-26049: the cookie contained a quoted ';' so it is ignored,
+                                        // rather than absorbing (and so exposing) the cookies that follow it
+                                        cookie = null;
+                                    }
                                     else
                                     {
                                         cookie = new Cookie(name, value);
@@ -276,6 +298,7 @@ public class CookieCutter
                                 name = null;
                                 tokenstart = -1;
                                 invalue=false;
+                                reject=false;
 
                                 break;
                             }

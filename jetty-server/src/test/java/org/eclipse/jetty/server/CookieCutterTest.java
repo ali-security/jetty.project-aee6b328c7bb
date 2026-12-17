@@ -18,14 +18,24 @@
 
 package org.eclipse.jetty.server;
 
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.not;
 import static org.hamcrest.MatcherAssert.assertThat;
+
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.stream.Stream;
 
 import javax.servlet.http.Cookie;
 
 import org.eclipse.jetty.http.CookieCompliance;
 import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 
 public class CookieCutterTest
 {
@@ -211,5 +221,93 @@ public class CookieCutterTest
         Cookie cookies[] = parseCookieHeaders(CookieCompliance.RFC6265,rawCookie);
         
         assertThat("Cookies.length", cookies.length, is(0));
+    }
+
+    public static Stream<Arguments> rfc6265Cookies()
+    {
+        return Stream.of(
+            // CVE-2023-26049: a ';' inside a quoted value must not let that cookie absorb the following cookies
+            Arguments.of("A=\"1; B=2\"; C=3", Arrays.asList("C=3")),
+            Arguments.of("A=\"1; B=2; C=3", Arrays.asList()),
+            Arguments.of("A=\"1\"x; B=2\"; C=3", Arrays.asList("C=3")),
+            Arguments.of("A=\"1\\; B=2\"; C=3", Arrays.asList("C=3")),
+            Arguments.of("SESSION=1234; other=\"quoted=;HttpOnly_cookie=secret\"", Arrays.asList("SESSION=1234")),
+
+            // Behaviour unchanged by the fix
+            Arguments.of("A=1; B=2; C=3", Arrays.asList("A=1", "B=2", "C=3")),
+            Arguments.of("A=\"1\"; B=2; C=3", Arrays.asList("A=1", "B=2", "C=3")),
+            Arguments.of("A=\"1 B=2\"; C=3", Arrays.asList("A=1 B=2", "C=3")),
+            Arguments.of("A=\"1,\"; B=2; C=3", Arrays.asList("A=1,", "B=2", "C=3")),
+            Arguments.of("A=\"\\1\"; B=2; C=3", Arrays.asList("A=1", "B=2", "C=3")),
+            Arguments.of("x=\"abc", Arrays.asList("x=\"abc"))
+        );
+    }
+
+    @ParameterizedTest
+    @MethodSource("rfc6265Cookies")
+    public void testRFC6265Cookie(String input, List<String> expected)
+    {
+        Cookie[] cookies = parseCookieHeaders(CookieCompliance.RFC6265, input);
+        assertThat("Cookies of <" + input + ">", toNameValues(cookies), is(expected));
+    }
+
+    public static Stream<Arguments> rfc2965Cookies()
+    {
+        return Stream.of(
+            // RFC2965 compliance keeps its lenient handling of ';' inside quoted values
+            Arguments.of("A=\"1; B=2\"; C=3", Arrays.asList("A=1; B=2", "C=3")),
+            Arguments.of("A=\"1\\; B=2\"; C=3", Arrays.asList("A=1; B=2", "C=3")),
+            Arguments.of("A=\"1,\"; B=2; C=3", Arrays.asList("A=1,", "B=2", "C=3")),
+            Arguments.of("A=\"\\1\"; B=2; C=3", Arrays.asList("A=1", "B=2", "C=3"))
+        );
+    }
+
+    @ParameterizedTest
+    @MethodSource("rfc2965Cookies")
+    public void testRFC2965Cookie(String input, List<String> expected)
+    {
+        Cookie[] cookies = parseCookieHeaders(CookieCompliance.RFC2965, input);
+        assertThat("Cookies of <" + input + ">", toNameValues(cookies), is(expected));
+    }
+
+    /**
+     * CVE-2023-26049 / GHSA-p26g-97m4-6q7c: an attacker controlled cookie with a quoted value
+     * must not smuggle the value of a following (possibly HttpOnly) cookie.
+     */
+    @ParameterizedTest
+    @MethodSource("smuggledCookies")
+    public void testCookieSmuggling(String input)
+    {
+        Cookie[] cookies = parseCookieHeaders(CookieCompliance.RFC6265, input);
+        for (Cookie cookie : cookies)
+        {
+            assertThat("Cookie.name of <" + input + ">", cookie.getName(), not(is("DISPLAY_LANGUAGE")));
+            assertThat("Cookie.value of <" + input + ">", cookie.getValue(), not(containsString("JSESSIONID")));
+            assertThat("Cookie.value of <" + input + ">", cookie.getValue(), not(containsString("1337")));
+        }
+    }
+
+    public static Stream<String> smuggledCookies()
+    {
+        return Stream.of(
+            // The advisory example
+            "DISPLAY_LANGUAGE=\"b; JSESSIONID=1337; c=d\"",
+            // Smuggled cookie last, so the quote is never terminated
+            "DISPLAY_LANGUAGE=\"b; JSESSIONID=1337",
+            // The ';' separator escaped by a trailing backslash in the attacker controlled value
+            "DISPLAY_LANGUAGE=\"b\\; JSESSIONID=1337",
+            "DISPLAY_LANGUAGE=\"b\\; JSESSIONID=1337\"",
+            "DISPLAY_LANGUAGE=\"b\\; JSESSIONID=1337; c=d\""
+        );
+    }
+
+    private static List<String> toNameValues(Cookie[] cookies)
+    {
+        List<String> nameValues = new ArrayList<>();
+        for (Cookie cookie : cookies)
+        {
+            nameValues.add(cookie.getName() + "=" + cookie.getValue());
+        }
+        return nameValues;
     }
 }

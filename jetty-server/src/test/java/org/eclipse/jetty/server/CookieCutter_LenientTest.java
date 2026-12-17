@@ -123,16 +123,17 @@ public class CookieCutter_LenientTest
 
             // Bad tspecials usage
             Arguments.of("foo=bar;baz", "foo", "bar"),
-            Arguments.of("foo=\"bar;baz\"", "foo", "bar;baz"),
+            // a ';' inside a quoted value rejects the cookie, to prevent cookie smuggling (CVE-2023-26049)
+            Arguments.of("foo=\"bar;baz\"", null, null),
             Arguments.of("z=a;b,c:d;e/f[g]", "z", "a"),
-            Arguments.of("z=\"a;b,c:d;e/f[g]\"", "z", "a;b,c:d;e/f[g]"),
+            Arguments.of("z=\"a;b,c:d;e/f[g]\"", null, null),
 
             // Quoted with other Cookie keywords
             Arguments.of("x=\"$Version=0\"", "x", "$Version=0"),
             Arguments.of("x=\"$Path=/\"", "x", "$Path=/"),
             Arguments.of("x=\"$Path=/ $Domain=.foo.com\"", "x", "$Path=/ $Domain=.foo.com"),
             Arguments.of("x=\" $Path=/ $Domain=.foo.com \"", "x", " $Path=/ $Domain=.foo.com "),
-            Arguments.of("a=\"b; $Path=/a; c=d; $PATH=/c; e=f\"; $Path=/e/", "a", "b; $Path=/a; c=d; $PATH=/c; e=f"),
+            Arguments.of("a=\"b; $Path=/a; c=d; $PATH=/c; e=f\"; $Path=/e/", null, null), // VIOLATES RFC6265, rejected (CVE-2023-26049)
 
             // Lots of equals signs
             Arguments.of("query=b=c&d=e", "query", "b=c&d=e"),
