@@ -627,6 +627,47 @@ public class ContextHandlerTest
     }
 
     @Test
+    public void testContextRedirectWithUnconsumedContent() throws Exception
+    {
+        Server server = new Server();
+        LocalConnector connector = new LocalConnector(server);
+        server.setConnectors(new Connector[] { connector });
+        ContextHandler context = new ContextHandler("/ctx");
+        server.setHandler(context);
+        server.start();
+
+        try
+        {
+            // The redirect is sent before the content is read, but all the content is
+            // available so it can be consumed and the connection remains persistent.
+            String response = connector.getResponse("POST /ctx HTTP/1.1\r\n" +
+                "Host: localhost\r\n" +
+                "Content-Length: 10\r\n" +
+                "\r\n" +
+                "0123456789");
+            assertThat(response, Matchers.startsWith("HTTP/1.1 302 "));
+            assertThat(response, Matchers.containsString("/ctx/"));
+            assertThat(response, Matchers.not(Matchers.containsString("Connection: close")));
+
+            // Only part of the promised content is sent, so it cannot be consumed without
+            // blocking and the connection must be closed rather than reused, otherwise the
+            // remaining content could be read as the start of the next request.
+            response = connector.getResponse("POST /ctx HTTP/1.1\r\n" +
+                "Host: localhost\r\n" +
+                "Content-Length: 10\r\n" +
+                "\r\n" +
+                "012345");
+            assertThat(response, Matchers.startsWith("HTTP/1.1 302 "));
+            assertThat(response, Matchers.containsString("/ctx/"));
+            assertThat(response, Matchers.containsString("Connection: close"));
+        }
+        finally
+        {
+            server.stop();
+        }
+    }
+
+    @Test
     public void testIsShutdown()
     {
         ContextHandler handler = new ContextHandler();

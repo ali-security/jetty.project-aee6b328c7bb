@@ -27,12 +27,15 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.ByteArrayOutputStream;
 import java.io.EOFException;
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Queue;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeoutException;
+import java.util.zip.GZIPOutputStream;
 import java.util.zip.ZipException;
 
 import javax.servlet.ReadListener;
@@ -512,7 +515,8 @@ public class HttpInputTest
         assertThat(_in.read(), equalTo((int)'A'));
 
         assertFalse(_in.consumeAll());
-        assertThat(_in.getContentConsumed(), equalTo(8L));
+        assertThat(_in.getContentConsumed(), equalTo(1L));
+        assertThat(_in.getContentReceived(), equalTo(8L));
 
         assertThat(_history.poll(), equalTo("Content succeeded AB"));
         assertThat(_history.poll(), equalTo("Content succeeded CD"));
@@ -534,7 +538,8 @@ public class HttpInputTest
         assertThat(_in.read(), equalTo((int)'A'));
 
         assertTrue(_in.consumeAll());
-        assertThat(_in.getContentConsumed(), equalTo(8L));
+        assertThat(_in.getContentConsumed(), equalTo(1L));
+        assertThat(_in.getContentReceived(), equalTo(8L));
 
         assertThat(_history.poll(), equalTo("Content succeeded AB"));
         assertThat(_history.poll(), equalTo("Content succeeded CD"));
@@ -695,5 +700,99 @@ public class HttpInputTest
         {
             server.stop();
         }
+    }
+
+    /**
+     * A request body that was received but only partially consumed by the application must never
+     * be visible to the next request sent on the same (reused) connection.  With GZIP request
+     * inflation enabled, the inflated remainder used to be retained across the recycling of the
+     * HttpInput and was then prepended to the body of the following request.
+     */
+    @Test
+    public void testUnconsumedGzipRequestContentIsNotPrependedToNextRequest() throws Exception
+    {
+        LeakTrackingByteBufferPool bufferPool = new LeakTrackingByteBufferPool(new ArrayByteBufferPool());
+        Server server = new Server();
+        LocalConnector connector = new LocalConnector(server,null,null,bufferPool,-1,new HttpConnectionFactory());
+        server.addConnector(connector);
+
+        GzipHandler gzipHandler = new GzipHandler();
+        gzipHandler.setInflateBufferSize(4096);
+        gzipHandler.setHandler(new AbstractHandler()
+        {
+            @Override
+            public void handle(String target, Request baseRequest, HttpServletRequest request, HttpServletResponse response)
+                throws IOException, ServletException
+            {
+                baseRequest.setHandled(true);
+                response.setContentType("text/plain");
+                if (target.startsWith("/partial"))
+                {
+                    // Read only the first few bytes and leave the rest of the (inflated) body unconsumed.
+                    byte[] buffer = new byte[4];
+                    int read = request.getInputStream().read(buffer);
+                    response.getOutputStream().write(buffer,0,read);
+                }
+                else
+                {
+                    IO.copy(request.getInputStream(),response.getOutputStream());
+                }
+            }
+        });
+        server.setHandler(gzipHandler);
+        server.start();
+
+        try
+        {
+            // A single connection, used for two pipelined-but-sequential requests.
+            LocalConnector.LocalEndPoint endPoint = connector.connect();
+
+            StringBuilder leak = new StringBuilder();
+            for (int i = 0; i < 64; i++)
+                leak.append("LEAK");
+
+            endPoint.addInput(gzipRequest("/partial","ABCD" + leak));
+            HttpTester.Response partial = HttpTester.parseResponse(endPoint.getResponse());
+            assertNotNull(partial);
+            assertThat(partial.getStatus(),equalTo(200));
+            assertThat(partial.getContent(),equalTo("ABCD"));
+
+            // The unconsumed remainder must have been discarded, so the connection can be reused
+            // and the next request must see only its own content.
+            assertThat(partial.get("Connection"),nullValue());
+
+            endPoint.addInput(gzipRequest("/echo","echo-me"));
+            HttpTester.Response echo = HttpTester.parseResponse(endPoint.getResponse());
+            assertNotNull(echo);
+            assertThat(echo.getStatus(),equalTo(200));
+            assertThat(echo.getContent(),equalTo("echo-me"));
+
+            assertThat("leaked acquires",bufferPool.getLeakedAcquires(),equalTo(0L));
+            assertThat("leaked releases",bufferPool.getLeakedReleases(),equalTo(0L));
+        }
+        finally
+        {
+            server.stop();
+        }
+    }
+
+    private static ByteBuffer gzipRequest(String uri, String content) throws IOException
+    {
+        ByteArrayOutputStream bout = new ByteArrayOutputStream();
+        try (GZIPOutputStream gzip = new GZIPOutputStream(bout))
+        {
+            gzip.write(content.getBytes(StandardCharsets.UTF_8));
+        }
+        byte[] body = bout.toByteArray();
+
+        HttpTester.Request request = HttpTester.newRequest();
+        request.setMethod("POST");
+        request.setURI(uri);
+        request.setVersion("HTTP/1.1");
+        request.setHeader("Host","tester");
+        request.setHeader("Content-Type","text/plain");
+        request.setHeader("Content-Encoding","gzip");
+        request.setContent(body);
+        return request.generate();
     }
 }

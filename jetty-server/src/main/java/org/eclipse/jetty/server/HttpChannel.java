@@ -38,9 +38,11 @@ import javax.servlet.ServletException;
 import javax.servlet.UnavailableException;
 
 import org.eclipse.jetty.http.BadMessageException;
+import org.eclipse.jetty.http.HttpField;
 import org.eclipse.jetty.http.HttpFields;
 import org.eclipse.jetty.http.HttpGenerator;
 import org.eclipse.jetty.http.HttpHeader;
+import org.eclipse.jetty.http.HttpHeaderValue;
 import org.eclipse.jetty.http.HttpMethod;
 import org.eclipse.jetty.http.HttpScheme;
 import org.eclipse.jetty.http.HttpStatus;
@@ -409,6 +411,15 @@ public class HttpChannel implements Runnable, HttpOutput.Interceptor
                             int code = icode != null ? icode : HttpStatus.INTERNAL_SERVER_ERROR_500;
                             _response.setStatus(code);
                             _request.setAttribute(RequestDispatcher.ERROR_STATUS_CODE,code);
+
+                            // The handling of the original dispatch failed and we are now going to dispatch
+                            // for an error page.  If there is content left over from the failed dispatch, then
+                            // we try to consume it here and if we fail we add a Connection:close.  This can't
+                            // be deferred to COMPLETE as the response will be committed by then.  Note that
+                            // _response.reset(true) above has just restored any Connection:keep-alive that
+                            // was derived from the request.
+                            ensureConsumeAllOrNotPersistent();
+
                             _request.setHandled(false);
                             _response.getHttpOutput().reopen();
 
@@ -489,6 +500,12 @@ public class HttpChannel implements Runnable, HttpOutput.Interceptor
                             }
                             else
                             {
+                                // Indicate Connection:close if we can't consume all the request content.
+                                // This can't be deferred to onCompleted() as the response will be
+                                // committed by then.
+                                if (!_response.isCommitted() && _response.getStatus() >= 200)
+                                    ensureConsumeAllOrNotPersistent();
+
                                 // RFC 7230, section 3.3.
                                 int status = _response.getStatus();
                                 boolean hasContent = !(_request.isHead() ||
@@ -539,6 +556,129 @@ public class HttpChannel implements Runnable, HttpOutput.Interceptor
 
         boolean suspended=action==Action.WAIT;
         return !suspended;
+    }
+
+    /**
+     * <p>Consume any request content that has been received but not consumed by the application
+     * and, if it cannot be consumed without blocking, ensure that the connection will not be
+     * reused, so that the unconsumed content can never be interpreted as the beginning of a
+     * subsequent request on the same connection.</p>
+     * <p>For HTTP/1.0 this is done by removing any {@code keep-alive} value from the response
+     * {@code Connection} header; for HTTP/1.1 by adding a {@code close} value to it.  This must
+     * be done before the response is committed.</p>
+     */
+    public void ensureConsumeAllOrNotPersistent()
+    {
+        HttpVersion version = _request.getHttpVersion();
+        if (version == null)
+            return;
+
+        switch (version)
+        {
+            case HTTP_1_0:
+            {
+                if (_request.getHttpInput().consumeAll())
+                    return;
+
+                // Remove any keep-alive value in Connection headers
+                List<HttpField> fields = getResponseConnectionFields();
+                if (fields == null || fields.isEmpty())
+                    return;
+
+                String v = valuesWithoutKeepAlive(fields);
+                if (v.length() == 0)
+                    _response.getHttpFields().remove(HttpHeader.CONNECTION);
+                else
+                    _response.getHttpFields().put(new HttpField(HttpHeader.CONNECTION, v));
+                break;
+            }
+
+            case HTTP_1_1:
+            {
+                if (_request.getHttpInput().consumeAll())
+                    return;
+
+                // Add close value to Connection headers
+                List<HttpField> fields = getResponseConnectionFields();
+                if (fields == null || fields.isEmpty())
+                {
+                    _response.getHttpFields().put(HttpConnection.CONNECTION_CLOSE);
+                    return;
+                }
+
+                boolean close = false;
+                for (HttpField field : fields)
+                {
+                    if (field.contains(HttpHeaderValue.CLOSE.asString()))
+                    {
+                        close = true;
+                        break;
+                    }
+                }
+
+                if (close)
+                {
+                    // Already indicating close, so only the redundant keep-alive values are removed.
+                    if (fields.size() == 1 && HttpConnection.CONNECTION_CLOSE.equals(fields.get(0)))
+                        return;
+                    _response.getHttpFields().put(new HttpField(HttpHeader.CONNECTION, valuesWithoutKeepAlive(fields)));
+                }
+                else
+                {
+                    String v = valuesWithoutKeepAlive(fields);
+                    _response.getHttpFields().put(new HttpField(HttpHeader.CONNECTION,
+                        v.length() == 0 ? HttpHeaderValue.CLOSE.asString() : v + ", " + HttpHeaderValue.CLOSE.asString()));
+                }
+                break;
+            }
+
+            default:
+                break;
+        }
+    }
+
+    /**
+     * @return the {@code Connection} fields of the response, in the order they were added,
+     * or null if there are none.
+     */
+    private List<HttpField> getResponseConnectionFields()
+    {
+        List<HttpField> fields = null;
+        for (HttpField field : _response.getHttpFields())
+        {
+            if (field.getHeader() == HttpHeader.CONNECTION)
+            {
+                if (fields == null)
+                    fields = new ArrayList<>();
+                fields.add(field);
+            }
+        }
+        return fields;
+    }
+
+    /**
+     * @param fields the {@code Connection} fields to flatten
+     * @return the comma separated list of all the values of the passed fields, with any
+     * {@code keep-alive} value removed.
+     */
+    private static String valuesWithoutKeepAlive(List<HttpField> fields)
+    {
+        StringBuilder builder = new StringBuilder();
+        for (HttpField field : fields)
+        {
+            String[] values = field.getValues();
+            if (values == null)
+                continue;
+            for (String value : values)
+            {
+                if (HttpHeaderValue.KEEP_ALIVE.is(value))
+                    continue;
+                if (builder.length() > 0)
+                    builder.append(", ");
+                builder.append(value);
+            }
+        }
+        return builder.toString();
     }
 
     protected void sendError(int code, String reason)
