@@ -1045,13 +1045,22 @@ public class SessionHandler extends ScopedHandler
                 if (invalidate)
                 {
                     session.beginInvalidate();
-                    
+
                     if (_sessionListeners!=null)
                     {
-                        HttpSessionEvent event=new HttpSessionEvent(session);      
-                        for (int i = _sessionListeners.size()-1; i>=0; i--)
+                        //a badly behaved listener must not prevent the invalidation
+                        //of the session from being completed
+                        try
                         {
-                            _sessionListeners.get(i).sessionDestroyed(event);
+                            HttpSessionEvent event=new HttpSessionEvent(session);
+                            for (int i = _sessionListeners.size()-1; i>=0; i--)
+                            {
+                                _sessionListeners.get(i).sessionDestroyed(event);
+                            }
+                        }
+                        catch (Exception e)
+                        {
+                            LOG.warn("Error during Session destroy listener", e);
                         }
                     }
                 }
@@ -1223,13 +1232,21 @@ public class SessionHandler extends ScopedHandler
 
         try
         {
-            //remove the session and call the destroy listeners
-            Session session = removeSession(id, true);
-
-            if (session != null)
+            Session session = null;
+            try
             {
-                _sessionTimeStats.record(round((System.currentTimeMillis() - session.getSessionData().getCreated())/1000.0));
-                session.finishInvalidate();   
+                //remove the session and call the destroy listeners
+                session = removeSession(id, true);
+            }
+            finally
+            {
+                //call the attribute removed listeners and finally mark the session
+                //as invalid, even if something above failed
+                if (session != null)
+                {
+                    _sessionTimeStats.record(round((System.currentTimeMillis() - session.getSessionData().getCreated())/1000.0));
+                    session.finishInvalidate();
+                }
             }
         }
         catch (Exception e)

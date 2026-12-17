@@ -21,6 +21,7 @@ package org.eclipse.jetty.server.session;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.isIn;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -38,12 +39,15 @@ import javax.servlet.http.HttpServletResponse;
 import javax.servlet.http.HttpSession;
 import javax.servlet.http.HttpSessionBindingEvent;
 import javax.servlet.http.HttpSessionBindingListener;
+import javax.servlet.http.HttpSessionEvent;
+import javax.servlet.http.HttpSessionListener;
 
 import org.eclipse.jetty.client.HttpClient;
 import org.eclipse.jetty.client.api.ContentResponse;
 import org.eclipse.jetty.client.api.Request;
 import org.eclipse.jetty.servlet.ServletContextHandler;
 import org.eclipse.jetty.servlet.ServletHolder;
+import org.eclipse.jetty.util.component.LifeCycle;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -74,7 +78,7 @@ public class SessionListenerTest
         TestServer server = new TestServer(0, inactivePeriod, scavengePeriod, 
                                            cacheFactory, storeFactory);
         ServletContextHandler context = server.addContext(contextPath);
-        TestHttpSessionListener listener = new TestHttpSessionListener(true);
+        TestHttpSessionListener listener = new TestHttpSessionListener(true, true);
         context.getSessionHandler().addEventListener(listener);
         TestServlet servlet = new TestServlet();
         ServletHolder holder = new ServletHolder(servlet);
@@ -119,7 +123,86 @@ public class SessionListenerTest
         }
     }
 
-    
+    /**
+     * Test that if a session listener throws an exception during sessionDestroyed
+     * the session is still invalidated.
+     *
+     * @throws Exception
+     */
+    @Test
+    public void testListenerWithInvalidationException() throws Exception
+    {
+        String contextPath = "";
+        String servletMapping = "/server";
+        int inactivePeriod = 6;
+        int scavengePeriod = -1;
+
+        DefaultSessionCacheFactory cacheFactory = new DefaultSessionCacheFactory();
+        cacheFactory.setEvictionPolicy(SessionCache.NEVER_EVICT);
+        SessionDataStoreFactory storeFactory = new TestSessionDataStoreFactory();
+        ((AbstractSessionDataStoreFactory)storeFactory).setGracePeriodSec(scavengePeriod);
+
+        TestServer server = new TestServer(0, inactivePeriod, scavengePeriod,
+                                           cacheFactory, storeFactory);
+        ServletContextHandler context = server.addContext(contextPath);
+        ThrowingSessionListener listener = new ThrowingSessionListener();
+        context.getSessionHandler().addEventListener(listener);
+        InvalidatingTestServlet servlet = new InvalidatingTestServlet();
+        ServletHolder holder = new ServletHolder(servlet);
+        context.addServlet(holder, servletMapping);
+
+        try
+        {
+            server.start();
+            int port1 = server.getPort();
+
+            HttpClient client = new HttpClient();
+            client.start();
+            try
+            {
+                String url = "http://localhost:" + port1 + contextPath + servletMapping;
+                // Create the session
+                ContentResponse response1 = client.GET(url + "?action=init");
+                assertEquals(HttpServletResponse.SC_OK, response1.getStatus());
+                String sessionCookie = response1.getHeaders().get("Set-Cookie");
+                assertNotNull(sessionCookie);
+                assertTrue(servlet.bindingListener.bound);
+
+                String sessionId = TestServer.extractSessionId(sessionCookie);
+
+                // Make a request which will invalidate the existing session
+                Request request2 = client.newRequest(url + "?action=test");
+                ContentResponse response2 = request2.send();
+                assertEquals(HttpServletResponse.SC_OK, response2.getStatus());
+
+                //the session must be fully invalid: using it must now fail
+                assertNotNull(servlet.attributeException, "session still readable after invalidate");
+                assertTrue(servlet.attributeException instanceof IllegalStateException);
+                assertNotNull(servlet.accessTimeException, "last access time still readable after invalidate");
+                assertTrue(servlet.accessTimeException instanceof IllegalStateException);
+                assertNotNull(servlet.writeException, "session still writable after invalidate");
+                assertTrue(servlet.writeException instanceof IllegalStateException);
+
+                //the attribute listeners must have been called, despite the
+                //destroy listener throwing
+                assertTrue(servlet.bindingListener.unbound, "attributes not unbound after invalidate");
+
+                //check session no longer exists
+                assertFalse(context.getSessionHandler().getSessionCache().contains(sessionId));
+                assertFalse(context.getSessionHandler().getSessionCache().getSessionDataStore().exists(sessionId));
+            }
+            finally
+            {
+                LifeCycle.stop(client);
+            }
+        }
+        finally
+        {
+            LifeCycle.stop(server);
+        }
+    }
+
+
     /**
      * Test that listeners are called when a session expires.
      * 
@@ -144,9 +227,9 @@ public class SessionListenerTest
         ServletHolder holder = new ServletHolder(servlet);
         ServletContextHandler context = server1.addContext(contextPath);
         context.addServlet(holder, servletMapping);
-        TestHttpSessionListener listener = new TestHttpSessionListener(true);
+        TestHttpSessionListener listener = new TestHttpSessionListener(true, true);
         context.getSessionHandler().addEventListener(listener);
-        
+
         server1.start();
         int port1 = server1.getPort();
 
@@ -171,7 +254,8 @@ public class SessionListenerTest
 
             assertThat(sessionId, isIn(listener.destroyedSessions));
 
-            assertNull(listener.ex);
+            assertNull(listener.attributeException);
+            assertNull(listener.accessTimeException);
         }
         finally
         {
@@ -203,8 +287,8 @@ public class SessionListenerTest
         ServletHolder holder = new ServletHolder(servlet);
         ServletContextHandler context = server1.addContext(contextPath);
         context.addServlet(holder, servletMapping);
-        TestHttpSessionListener listener = new TestHttpSessionListener();
-        
+        TestHttpSessionListener listener = new TestHttpSessionListener(true, true);
+
         context.getSessionHandler().addEventListener(listener);
         
         server1.start();
@@ -236,7 +320,8 @@ public class SessionListenerTest
             
             assertTrue (listener.destroyedSessions.contains("1234"));
 
-            assertNull(listener.ex);
+            assertNull(listener.attributeException);
+            assertNull(listener.accessTimeException);
 
         }
         finally
@@ -295,6 +380,87 @@ public class SessionListenerTest
         }
     }
     
+    /**
+     * A session listener that misbehaves by throwing from sessionDestroyed.
+     */
+    public static class ThrowingSessionListener implements HttpSessionListener
+    {
+
+        @Override
+        public void sessionCreated(HttpSessionEvent se)
+        {
+        }
+
+        @Override
+        public void sessionDestroyed(HttpSessionEvent se)
+        {
+            throw new IllegalStateException("Exception during sessionDestroyed");
+        }
+
+    }
+
+    /**
+     * Servlet that invalidates its session and then probes it, so that a test can
+     * assert the invalidation really completed.
+     */
+    public static class InvalidatingTestServlet extends HttpServlet
+    {
+        private static final long serialVersionUID = 1L;
+        public final MySessionBindingListener bindingListener = new MySessionBindingListener();
+        public volatile Exception attributeException;
+        public volatile Exception accessTimeException;
+        public volatile Exception writeException;
+
+        @Override
+        protected void doGet(HttpServletRequest request, HttpServletResponse httpServletResponse) throws ServletException, IOException
+        {
+            String action = request.getParameter("action");
+
+            if ("init".equals(action))
+            {
+                HttpSession session = request.getSession(true);
+                assertNotNull(session);
+                session.setAttribute("foo", bindingListener);
+            }
+            else if ("test".equals(action))
+            {
+                HttpSession session = request.getSession(false);
+                assertNotNull(session);
+
+                //invalidate the existing session: the destroy listener will throw
+                session.invalidate();
+
+                //the session must now be completely invalid
+                try
+                {
+                    session.getAttribute("foo");
+                }
+                catch (Exception e)
+                {
+                    attributeException = e;
+                }
+
+                try
+                {
+                    session.getLastAccessedTime();
+                }
+                catch (Exception e)
+                {
+                    accessTimeException = e;
+                }
+
+                try
+                {
+                    session.setAttribute("bar", "value");
+                }
+                catch (Exception e)
+                {
+                    writeException = e;
+                }
+            }
+        }
+    }
+
     public static class SimpleTestServlet extends HttpServlet
     {
         private static final long serialVersionUID = 1L;
